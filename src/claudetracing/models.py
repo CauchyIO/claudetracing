@@ -38,6 +38,9 @@ class TraceInfo(BaseModel):
     execution_time_ms: float | None = None
     status: str | None = None
     tags: dict[str, str] = Field(default_factory=dict)
+    trace_metadata: dict[str, str] = Field(default_factory=dict)
+    trace_location: str | None = None
+    client_request_id: str | None = None
 
 
 class TraceSummary(BaseModel):
