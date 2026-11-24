@@ -5,8 +5,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Literal
+import sys
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse
+
+from pydantic import ValidationError
 
 from claudetracing.agy import (
     AgyTracingConfig,
@@ -32,6 +35,9 @@ from claudetracing.copilot import (
     disable_copilot,
     get_copilot_status,
 )
+
+if TYPE_CHECKING:
+    from claudetracing.uc import UcBinding
 
 # ANSI color codes
 YELLOW = "\033[33m"
@@ -71,64 +77,60 @@ def _merge_env_layer(target: dict[str, str], source: dict[str, str]) -> None:
         target[k] = v
 
 
-def load_tracing_env(project_root: Path | None = None) -> None:
-    """Populate os.environ with tracing settings from the project's agent configs.
+_AGENT_LAYERS: dict[str, tuple[str, ...]] = {
+    "all": ("codex", "agy", "copilot", "claude"),
+    "both": ("codex", "claude"),
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "copilot": ("copilot",),
+    "agy": ("agy",),
+}
 
-    Precedence (highest first):
-      1. Existing os.environ (except bare 'databricks' upgraded by local 'databricks://<profile>')
-      2. .claude/settings.local.json ('env', fallback 'environment')
-      3. .claude/settings.json ('env', fallback 'environment')
-      4. .github/hooks/mlflow-tracing.local.json & .github/hooks/mlflow-tracing.json
-      5. .agents/mlflow-tracing.json
-      6. .codex/mlflow-tracing.json (or ~/.codex/mlflow-tracing.json)
-    """
-    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
-    root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
 
-    merged: dict[str, str] = {}
+def _codex_layer(root: Path) -> dict[str, str]:
+    cfg, _, _ = load_codex_tracing_config(root)
+    if cfg is None:
+        return {}
+    layer = {
+        "MLFLOW_TRACKING_URI": cfg.tracking_uri,
+        "MLFLOW_EXPERIMENT_ID": cfg.experiment_id,
+        "MLFLOW_TRACE_LOCATION": cfg.trace_location,
+        "MLFLOW_TRACKING_TOKEN": cfg.tracking_token,
+        "MLFLOW_TRACING_SQL_WAREHOUSE_ID": cfg.sql_warehouse_id,
+    }
+    return {k: v for k, v in layer.items() if v}
 
-    # 6. Codex tracing config
-    codex_cfg, _, _ = load_codex_tracing_config(root)
-    if codex_cfg is not None:
-        if codex_cfg.tracking_uri:
-            merged["MLFLOW_TRACKING_URI"] = codex_cfg.tracking_uri
-        if codex_cfg.experiment_id:
-            merged["MLFLOW_EXPERIMENT_ID"] = codex_cfg.experiment_id
-        if codex_cfg.trace_location:
-            merged["MLFLOW_TRACE_LOCATION"] = codex_cfg.trace_location
-        if codex_cfg.tracking_token:
-            merged["MLFLOW_TRACKING_TOKEN"] = codex_cfg.tracking_token
 
-    # 5. Antigravity (.agents/mlflow-tracing.json)
-    agy_cfg_file = agy_tracing_config_path(root)
-    if agy_cfg_file.exists():
-        try:
-            agy_cfg = AgyTracingConfig.model_validate_json(
-                agy_cfg_file.read_text(encoding="utf-8")
-            )
-            agy_layer: dict[str, str] = {"MLFLOW_CLAUDE_TRACING_ENABLED": "true"}
-            if agy_cfg.tracking_uri:
-                agy_layer["MLFLOW_TRACKING_URI"] = agy_cfg.tracking_uri
-            if agy_cfg.experiment_id:
-                agy_layer["MLFLOW_EXPERIMENT_ID"] = agy_cfg.experiment_id
-            if agy_cfg.experiment_name:
-                agy_layer["MLFLOW_EXPERIMENT_NAME"] = agy_cfg.experiment_name
-            if agy_cfg.tracking_token:
-                agy_layer["MLFLOW_TRACKING_TOKEN"] = agy_cfg.tracking_token
-            _merge_env_layer(merged, agy_layer)
-        except Exception:
-            pass
+def _agy_layer(root: Path) -> dict[str, str]:
+    path = agy_tracing_config_path(root)
+    if not path.exists():
+        return {}
+    try:
+        cfg = AgyTracingConfig.model_validate_json(path.read_text(encoding="utf-8"))
+    except ValidationError as e:
+        print(f"{YELLOW}Warning: ignoring invalid {path}: {e}{RESET}", file=sys.stderr)
+        return {}
+    layer = {
+        "MLFLOW_CLAUDE_TRACING_ENABLED": "true",
+        "MLFLOW_TRACKING_URI": cfg.tracking_uri,
+        "MLFLOW_EXPERIMENT_ID": cfg.experiment_id,
+        "MLFLOW_EXPERIMENT_NAME": cfg.experiment_name,
+        "MLFLOW_TRACKING_TOKEN": cfg.tracking_token,
+        "MLFLOW_TRACE_LOCATION": cfg.trace_location,
+        "MLFLOW_TRACING_SQL_WAREHOUSE_ID": cfg.sql_warehouse_id,
+    }
+    return {k: v for k, v in layer.items() if v}
 
-    # 4. GitHub Copilot (.github/hooks/mlflow-tracing.json + .local.json)
+
+def _copilot_layers(root: Path) -> list[dict[str, str]]:
+    layers: list[dict[str, str]] = []
     cp_cfg_file = copilot_config_path(root)
     if cp_cfg_file.exists():
         try:
             cp_data = json.loads(cp_cfg_file.read_text(encoding="utf-8"))
             for h in cp_data.get("hooks", {}).get("Stop", []):
                 if isinstance(h, dict) and isinstance(h.get("env"), dict):
-                    _merge_env_layer(
-                        merged, {str(k): str(v) for k, v in h["env"].items()}
-                    )
+                    layers.append({str(k): str(v) for k, v in h["env"].items()})
         except (json.JSONDecodeError, OSError):
             pass
     cp_local_file = copilot_local_config_path(root)
@@ -136,13 +138,14 @@ def load_tracing_env(project_root: Path | None = None) -> None:
         try:
             cp_local = json.loads(cp_local_file.read_text(encoding="utf-8"))
             if isinstance(cp_local.get("env"), dict):
-                _merge_env_layer(
-                    merged, {str(k): str(v) for k, v in cp_local["env"].items()}
-                )
+                layers.append({str(k): str(v) for k, v in cp_local["env"].items()})
         except (json.JSONDecodeError, OSError):
             pass
+    return layers
 
-    # 3 & 2. Claude Code (.claude/settings.json then .claude/settings.local.json)
+
+def _claude_layers(root: Path) -> list[dict[str, str]]:
+    layers: list[dict[str, str]] = []
     for name in ("settings.json", "settings.local.json"):
         path = root / ".claude" / name
         if not path.exists():
@@ -151,15 +154,57 @@ def load_tracing_env(project_root: Path | None = None) -> None:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
-        _merge_env_layer(merged, _extract_env_dict(data))
+        layers.append(_extract_env_dict(data))
+    return layers
+
+
+def read_tracing_env(
+    project_root: Path | None = None, *, agent: AgentChoice | None = None
+) -> dict[str, str]:
+    """Merge tracing settings from the project's agent configs (without touching os.environ).
+
+    Precedence (highest first) for project-wide use (`agent=None` or `"all"`):
+      1. .claude/settings.local.json ('env', fallback 'environment')
+      2. .claude/settings.json ('env', fallback 'environment')
+      3. .github/hooks/mlflow-tracing.local.json & .github/hooks/mlflow-tracing.json
+      4. .agents/mlflow-tracing.json
+      5. .codex/mlflow-tracing.json (or ~/.codex/mlflow-tracing.json)
+
+    A running hook passes its own `agent` so an unrelated agent's config cannot redirect it.
+    """
+    root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
+    selected = _AGENT_LAYERS[agent or "all"]
+
+    merged: dict[str, str] = {}
+    if "codex" in selected:
+        merged.update(_codex_layer(root))
+    if "agy" in selected:
+        _merge_env_layer(merged, _agy_layer(root))
+    if "copilot" in selected:
+        for layer in _copilot_layers(root):
+            _merge_env_layer(merged, layer)
+    if "claude" in selected:
+        for layer in _claude_layers(root):
+            _merge_env_layer(merged, layer)
 
     uri_val = merged.get("MLFLOW_TRACKING_URI", "")
     if uri_val.startswith("databricks://"):
         extracted_prof = uri_val.removeprefix("databricks://").strip("/")
         if extracted_prof:
             merged.setdefault("DATABRICKS_CONFIG_PROFILE", extracted_prof)
+    return merged
 
-    for key, value in merged.items():
+
+def load_tracing_env(
+    project_root: Path | None = None, *, agent: AgentChoice | None = None
+) -> None:
+    """Populate os.environ with tracing settings from the project's agent configs.
+
+    Existing os.environ wins, except a bare 'databricks' URI is upgraded by a configured
+    'databricks://<profile>'. See `read_tracing_env` for config precedence.
+    """
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    for key, value in read_tracing_env(project_root, agent=agent).items():
         if (
             key == "MLFLOW_TRACKING_URI"
             and os.environ.get("MLFLOW_TRACKING_URI") == "databricks"
@@ -315,6 +360,7 @@ def create_settings_file(
     experiment_id: str | None = None,
     tracking_token: str | None = None,
     trace_location: str | None = None,
+    sql_warehouse_id: str | None = None,
 ) -> Path:
     """Create or update `.claude/settings.json` (and `.claude/settings.local.json` for local auth).
 
@@ -371,6 +417,11 @@ def create_settings_file(
         env_block["MLFLOW_TRACE_LOCATION"] = trace_location.strip()
     else:
         env_block.pop("MLFLOW_TRACE_LOCATION", None)
+
+    if sql_warehouse_id and sql_warehouse_id.strip():
+        env_block["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = sql_warehouse_id.strip()
+    else:
+        env_block.pop("MLFLOW_TRACING_SQL_WAREHOUSE_ID", None)
 
     # Never commit machine-local profiles, tokens, or legacy enrichment flags
     env_block.pop("DATABRICKS_CONFIG_PROFILE", None)
@@ -642,6 +693,7 @@ def get_claude_status(project_root: Path | None = None) -> dict:
         "experiment_id": merged.get("MLFLOW_EXPERIMENT_ID"),
         "experiment_name": merged.get("MLFLOW_EXPERIMENT_NAME"),
         "trace_location": merged.get("MLFLOW_TRACE_LOCATION"),
+        "sql_warehouse_id": merged.get("MLFLOW_TRACING_SQL_WAREHOUSE_ID"),
         "profile": merged.get("DATABRICKS_CONFIG_PROFILE"),
     }
 
@@ -690,6 +742,7 @@ def disable_claude_tracing(project_root: Path | None = None) -> bool:
                         "MLFLOW_EXPERIMENT_ID",
                         "MLFLOW_EXPERIMENT_NAME",
                         "MLFLOW_TRACE_LOCATION",
+                        "MLFLOW_TRACING_SQL_WAREHOUSE_ID",
                         "DATABRICKS_CONFIG_PROFILE",
                         "MLFLOW_TRACKING_TOKEN",
                         "CLAUDETRACING_ENRICHMENTS",
@@ -793,6 +846,7 @@ def _apply_agent_configs(
     experiment_id: str | None = None,
     tracking_token: str | None = None,
     trace_location: str | None = None,
+    sql_warehouse_id: str | None = None,
     install_plugin: bool = True,
     yes: bool = False,
 ) -> int:
@@ -814,6 +868,7 @@ def _apply_agent_configs(
             experiment_id=experiment_id,
             tracking_token=tracking_token,
             trace_location=trace_location,
+            sql_warehouse_id=sql_warehouse_id,
         )
         print(f"Configured Claude Code: {settings_path.relative_to(project_root)}")
         if install_plugin:
@@ -829,6 +884,7 @@ def _apply_agent_configs(
                 experiment_id=codex_exp_id,
                 trace_location=trace_location,
                 tracking_token=tracking_token,
+                sql_warehouse_id=sql_warehouse_id,
                 project_local=True,
             )
             print(
@@ -852,6 +908,8 @@ def _apply_agent_configs(
             experiment_name=experiment_name,
             profile=profile if not spn else None,
             tracking_token=tracking_token,
+            trace_location=trace_location,
+            sql_warehouse_id=sql_warehouse_id,
         )
         print(f"Configured GitHub Copilot: {cp_path.relative_to(project_root)}")
 
@@ -862,6 +920,8 @@ def _apply_agent_configs(
             experiment_id=experiment_id,
             experiment_name=experiment_name,
             tracking_token=tracking_token,
+            trace_location=trace_location,
+            sql_warehouse_id=sql_warehouse_id,
         )
         print(
             f"Configured Antigravity (agy): {hooks_file.relative_to(project_root)}, "
@@ -874,6 +934,102 @@ def _apply_agent_configs(
     return 0
 
 
+def _prepare_uc_binding(
+    project_root: Path,
+    *,
+    tracking_uri: str,
+    profile: str | None,
+    experiment_name: str | None,
+    experiment_id: str | None,
+    trace_location: str,
+    sql_warehouse_id: str | None,
+) -> "UcBinding | None":
+    """Provision and verify the experiment's UC binding once, before any agent config is written."""
+    from mlflow.exceptions import MlflowException
+
+    from claudetracing.uc import (
+        SQL_WAREHOUSE_ENV,
+        UcBindingError,
+        UcLocationError,
+        ensure_uc_binding,
+        resolve_sql_warehouse_id,
+    )
+
+    uri = f"databricks://{profile}" if profile else tracking_uri
+    try:
+        warehouse = resolve_sql_warehouse_id(
+            uri,
+            explicit=sql_warehouse_id,
+            configured=read_tracing_env(project_root).get(SQL_WAREHOUSE_ENV),
+            profile=profile,
+        )
+        binding = ensure_uc_binding(
+            uri,
+            experiment_name=experiment_name,
+            experiment_id=experiment_id,
+            trace_location=trace_location,
+            sql_warehouse_id=warehouse,
+        )
+    except (UcLocationError, UcBindingError, MlflowException) as e:
+        print(f"Error: {e}")
+        return None
+    print(
+        f"Verified Unity Catalog binding: experiment {binding.experiment_id} "
+        f"({binding.experiment_name}) -> {binding.full_table_prefix} "
+        f"(SQL warehouse {binding.sql_warehouse_id})"
+    )
+    return binding
+
+
+def _setup_uc(
+    project_root: Path,
+    agent: AgentChoice,
+    *,
+    spn: bool,
+    profile: str | None,
+    tracking_uri: str | None,
+    experiment_name: str | None,
+    experiment_id: str | None,
+    trace_location: str,
+    sql_warehouse_id: str | None,
+    yes: bool = False,
+) -> int:
+    """Bind the experiment to its UC table prefix, then distribute that binding to every agent."""
+    uri = "databricks" if (spn or profile) else (tracking_uri or "databricks")
+    if not (uri == "databricks" or uri.startswith("databricks://")):
+        print(
+            f"Error: --trace-location needs a Databricks tracking URI, got '{uri}'. "
+            "Use --profile, --spn, or --tracking-uri databricks[://<profile>]."
+        )
+        return 1
+    if not experiment_id and not experiment_name:
+        experiment_name = f"/Workspace/Shared/{project_root.name}"
+
+    binding = _prepare_uc_binding(
+        project_root,
+        tracking_uri=uri,
+        profile=profile,
+        experiment_name=experiment_name,
+        experiment_id=experiment_id,
+        trace_location=trace_location,
+        sql_warehouse_id=sql_warehouse_id,
+    )
+    if binding is None:
+        return 1
+    return _apply_agent_configs(
+        project_root,
+        agent,
+        profile=profile,
+        spn=spn,
+        tracking_uri=uri,
+        experiment_name=binding.experiment_name,
+        experiment_id=binding.experiment_id,
+        trace_location=binding.full_table_prefix,
+        sql_warehouse_id=binding.sql_warehouse_id,
+        yes=yes,
+    )
+
+
 def run_setup(
     *,
     spn: bool = False,
@@ -884,6 +1040,7 @@ def run_setup(
     experiment_id: str | None = None,
     tracking_token: str | None = None,
     trace_location: str | None = None,
+    sql_warehouse_id: str | None = None,
     yes: bool = False,
 ) -> int:
     """Run the interactive or flag-driven setup process."""
@@ -896,6 +1053,21 @@ def run_setup(
     # Non-interactive fast path when flags are supplied
     if yes or tracking_uri or profile or experiment or experiment_id:
         selected_agent: AgentChoice = agent or "both"
+
+        if trace_location:
+            return _setup_uc(
+                project_root,
+                selected_agent,
+                spn=spn,
+                profile=profile,
+                tracking_uri=tracking_uri,
+                experiment_name=experiment,
+                experiment_id=experiment_id,
+                trace_location=trace_location,
+                sql_warehouse_id=sql_warehouse_id,
+                yes=yes,
+            )
+
         exp_name = experiment or project_root.name
 
         if spn:
@@ -909,7 +1081,6 @@ def run_setup(
                 tracking_uri=uri,
                 experiment_name=exp_name,
                 experiment_id=experiment_id,
-                trace_location=trace_location,
                 yes=yes,
             )
 
@@ -929,7 +1100,6 @@ def run_setup(
                 tracking_uri=uri,
                 experiment_name=exp_name,
                 experiment_id=resolved_id,
-                trace_location=trace_location,
                 yes=yes,
             )
 
@@ -960,7 +1130,6 @@ def run_setup(
             experiment_name=exp_name,
             experiment_id=resolved_id,
             tracking_token=tracking_token,
-            trace_location=trace_location,
             yes=yes,
         )
 
@@ -992,7 +1161,19 @@ def run_setup(
         selected_agent = agent
 
     if spn:
-        return setup_spn(agent=selected_agent, trace_location=trace_location)
+        return setup_spn(
+            agent=selected_agent,
+            trace_location=trace_location,
+            sql_warehouse_id=sql_warehouse_id,
+        )
+
+    if trace_location:
+        # Unity Catalog trace locations only exist on Databricks.
+        return setup_databricks(
+            agent=selected_agent,
+            trace_location=trace_location,
+            sql_warehouse_id=sql_warehouse_id,
+        )
 
     storage_type = prompt_choice(
         "\nWhere should traces be stored?",
@@ -1004,18 +1185,17 @@ def run_setup(
     )
 
     if storage_type == 0:
-        return setup_databricks(agent=selected_agent, trace_location=trace_location)
+        return setup_databricks(agent=selected_agent)
     if storage_type == 1:
-        return setup_self_hosted(
-            agent=selected_agent,
-            trace_location=trace_location,
-            tracking_token=tracking_token,
-        )
-    return setup_local(agent=selected_agent, trace_location=trace_location)
+        return setup_self_hosted(agent=selected_agent, tracking_token=tracking_token)
+    return setup_local(agent=selected_agent)
 
 
 def setup_spn(
-    agent: AgentChoice = "claude", *, trace_location: str | None = None
+    agent: AgentChoice = "claude",
+    *,
+    trace_location: str | None = None,
+    sql_warehouse_id: str | None = None,
 ) -> int:
     """Configure headless service-principal tracing — no local profile, no secrets on disk."""
     project_root = Path.cwd().resolve()
@@ -1036,14 +1216,26 @@ def setup_spn(
         user = prompt("Databricks email (for personal folder path)")
         experiment_path = f"/Workspace/Users/{user}/{exp_name}"
 
-    rc = _apply_agent_configs(
-        project_root,
-        agent,
-        spn=True,
-        tracking_uri="databricks",
-        experiment_name=experiment_path,
-        trace_location=trace_location,
-    )
+    if trace_location:
+        rc = _setup_uc(
+            project_root,
+            agent,
+            spn=True,
+            profile=None,
+            tracking_uri="databricks",
+            experiment_name=experiment_path,
+            experiment_id=None,
+            trace_location=trace_location,
+            sql_warehouse_id=sql_warehouse_id,
+        )
+    else:
+        rc = _apply_agent_configs(
+            project_root,
+            agent,
+            spn=True,
+            tracking_uri="databricks",
+            experiment_name=experiment_path,
+        )
     if rc != 0:
         return rc
 
@@ -1065,6 +1257,12 @@ def setup_self_hosted(
     tracking_token: str | None = None,
 ) -> int:
     """Setup self-hosted MLflow tracking server (http:// or https://)."""
+    if trace_location:
+        print(
+            "Error: --trace-location needs Databricks; Unity Catalog trace tables "
+            "cannot live on a self-hosted or local MLflow server."
+        )
+        return 1
     project_root = Path.cwd().resolve()
 
     while True:
@@ -1101,7 +1299,6 @@ def setup_self_hosted(
         experiment_name=exp_name,
         experiment_id=exp_id,
         tracking_token=token or tracking_token,
-        trace_location=trace_location,
     )
     if rc != 0:
         return rc
@@ -1115,6 +1312,12 @@ def setup_local(
     agent: AgentChoice = "both", *, trace_location: str | None = None
 ) -> int:
     """Setup local MLflow tracking server (http://localhost:5000)."""
+    if trace_location:
+        print(
+            "Error: --trace-location needs Databricks; Unity Catalog trace tables "
+            "cannot live on a self-hosted or local MLflow server."
+        )
+        return 1
     project_root = Path.cwd().resolve()
     uri = prompt("Local MLflow Server URL", default=LOCAL_DEFAULT_URI)
     if not is_valid_http_uri(uri):
@@ -1139,7 +1342,6 @@ def setup_local(
         tracking_uri=uri,
         experiment_name=exp_name,
         experiment_id=exp_id,
-        trace_location=trace_location,
     )
     if rc != 0:
         return rc
@@ -1151,9 +1353,12 @@ def setup_local(
 
 
 def setup_databricks(
-    agent: AgentChoice = "both", *, trace_location: str | None = None
+    agent: AgentChoice = "both",
+    *,
+    trace_location: str | None = None,
+    sql_warehouse_id: str | None = None,
 ) -> int:
-    """Setup Databricks MLflow storage."""
+    """Setup Databricks MLflow storage, optionally bound to a Unity Catalog trace location."""
     try:
         subprocess.run(["databricks", "--version"], capture_output=True, check=True)
     except FileNotFoundError:
@@ -1195,6 +1400,23 @@ def setup_databricks(
             user = prompt("Databricks email (for personal folder path)")
         experiment_path = f"/Workspace/Users/{user}/{exp_name}"
 
+    if trace_location:
+        rc = _setup_uc(
+            project_root,
+            agent,
+            spn=False,
+            profile=profile,
+            tracking_uri=None,
+            experiment_name=experiment_path,
+            experiment_id=None,
+            trace_location=trace_location,
+            sql_warehouse_id=sql_warehouse_id,
+        )
+        if rc != 0:
+            return rc
+        print("\nSetup complete! Restart your coding agent to enable tracing.")
+        return 0
+
     print("\nVerifying connection to Databricks...")
     ok, exp_id = resolve_experiment("databricks", experiment_path, profile=profile)
     if not ok:
@@ -1216,7 +1438,6 @@ def setup_databricks(
         tracking_uri="databricks",
         experiment_name=experiment_path,
         experiment_id=exp_id,
-        trace_location=trace_location,
     )
     if rc != 0:
         return rc

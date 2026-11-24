@@ -2,6 +2,15 @@
 
 What each claudetracing release changed, newest first. The pull request that bumps the version in `pyproject.toml` (`uv version --bump patch|minor|major`) adds its section here. When the bump lands on `master`, CI publishes the package to PyPI and creates the GitHub release with that section as its body.
 
+## v0.7.0
+
+- Unity Catalog trace tables for all four agents: `traces init` and `traces codex|copilot|agy init` take `--trace-location catalog.schema[.prefix]` and `--sql-warehouse-id`. The experiment is linked once and verified, then every agent gets the resolved three-part prefix and warehouse.
+- `traces status` shows each agent's trace location and SQL warehouse. `traces disable` removes them.
+- The Copilot and Antigravity hooks check the experiment's UC link before exporting, and each hook reads only its own agent's config.
+- `traces search` reads UC locations (`--trace-location`, `--sql-warehouse-id`, or the project config) and accepts `trace:/...` and raw 32-hex trace IDs. Results now include trace metadata, location, and client request ID.
+- New `traces mirror` command copies historical traces from an experiment or a JSONL export into a UC location: validate first, write through the Databricks trace-info and OTLP endpoints, read back to verify, and resume from a checkpoint. Stub-only exports can be rehydrated from the source (`--rehydrate-missing`) or rebuilt (`--reconstruct-stubs`).
+- Requires `mlflow>=3.17.1`, the version the UC binding and OTLP contracts were checked against.
+
 ## v0.6.1
 
 - Depend on `mlflow>=3.14` instead of `mlflow[databricks]>=3.14`. The `databricks` extra pulled in `databricks-agents` and, through it, `whenever`, which has no Python 3.14 wheels, so `uv tool install claudetracing` failed on 3.14 machines without a Rust compiler. claudetracing uses none of the extra's packages; Databricks authentication comes from `databricks-sdk`, which `mlflow` already requires.

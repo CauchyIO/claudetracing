@@ -521,7 +521,11 @@ wheels = [
 
 [[package]]
 name = "claudetracing"
+<<<<<<< HEAD
 version = "0.6.1"
+=======
+version = "0.7.0"
+>>>>>>> 4a92962 (Release v0.7.0: Unity Catalog trace locations for all four agents, UC-aware search, and `traces mirror`. Init provisions and verifies one experiment binding before distributing the three-part prefix and SQL warehouse to Claude Code, Codex, Copilot, and Antigravity.)
 source = { editable = "." }
 dependencies = [
     { name = "mlflow" },
@@ -541,7 +545,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+<<<<<<< HEAD
     { name = "mlflow", specifier = ">=3.14" },
+=======
+    { name = "mlflow", extras = ["databricks"], specifier = ">=3.17.1" },
+>>>>>>> 4a92962 (Release v0.7.0: Unity Catalog trace locations for all four agents, UC-aware search, and `traces mirror`. Init provisions and verifies one experiment binding before distributing the three-part prefix and SQL warehouse to Claude Code, Codex, Copilot, and Antigravity.)
     { name = "pydantic", specifier = ">=2.0" },
     { name = "tomlkit", specifier = ">=0.13" },
     { name = "typer", specifier = ">=0.9" },

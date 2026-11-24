@@ -39,6 +39,11 @@ class CodexTracingConfig(BaseModel):
         validation_alias=AliasChoices("trackingToken", "tracking_token"),
         serialization_alias="trackingToken",
     )
+    sql_warehouse_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("sqlWarehouseId", "sql_warehouse_id"),
+        serialization_alias="sqlWarehouseId",
+    )
 
 
 class CodexStatus(BaseModel):
@@ -48,6 +53,7 @@ class CodexStatus(BaseModel):
     tracking_uri: str | None = None
     experiment_id: str | None = None
     trace_location: str | None = None
+    sql_warehouse_id: str | None = None
     scope: str = "none"
     config_path: Path | None = None
     binary_installed: bool = False
@@ -162,6 +168,7 @@ def configure_codex(
     trace_location: str | None = None,
     *,
     tracking_token: str | None = None,
+    sql_warehouse_id: str | None = None,
     project_local: bool = True,
 ) -> tuple[Path, Path]:
     """Configure Codex CLI tracing in `.codex/config.toml` and `.codex/mlflow-tracing.json`.
@@ -171,7 +178,8 @@ def configure_codex(
         syncs `$CODEX_HOME/config.toml` so `codex` CLI invokes the hook) while
         preserving comments and existing TOML sections.
       - Refuses to overwrite an unrelated user `notify` command.
-      - Writes `trackingUri` and `experimentId` to `.codex/mlflow-tracing.json`.
+      - Writes `trackingUri`, `experimentId`, and for Unity Catalog the resolved three-part
+        `traceLocation` and `sqlWarehouseId` to `.codex/mlflow-tracing.json`.
 
     Returns:
         Tuple of `(config_toml_path, mlflow_tracing_json_path)`.
@@ -199,6 +207,7 @@ def configure_codex(
         experiment_id=str(experiment_id),
         trace_location=trace_location,
         tracking_token=tracking_token,
+        sql_warehouse_id=sql_warehouse_id,
     )
     tracing_path.write_text(
         json.dumps(
@@ -256,6 +265,7 @@ def get_codex_status(project_root: Path | None = None) -> CodexStatus:
         tracking_uri=cfg.tracking_uri,
         experiment_id=cfg.experiment_id,
         trace_location=cfg.trace_location,
+        sql_warehouse_id=cfg.sql_warehouse_id,
         scope=scope,
         config_path=tracing_path,
         binary_installed=binary_ok,
@@ -327,7 +337,7 @@ def run_codex_hook(payload: str, project_root: Path | None = None) -> int:
             pass
 
     root = (cwd or Path.cwd()).resolve()
-    load_tracing_env(root)
+    load_tracing_env(root, agent="codex")
 
     binary = shutil.which("mlflow-codex")
     if not binary:

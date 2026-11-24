@@ -25,6 +25,8 @@ class CopilotTracingStatus(BaseModel):
     tracking_uri: str | None = None
     experiment_id: str | None = None
     experiment_name: str | None = None
+    trace_location: str | None = None
+    sql_warehouse_id: str | None = None
 
 
 def copilot_config_path(project_root: Path | None = None) -> Path:
@@ -45,6 +47,8 @@ def configure_copilot(
     experiment_name: str | None = None,
     profile: str | None = None,
     tracking_token: str | None = None,
+    trace_location: str | None = None,
+    sql_warehouse_id: str | None = None,
     async_mode: bool = True,
 ) -> Path:
     """Write .github/hooks/mlflow-tracing.json (and .local.json for machine-local secrets)."""
@@ -65,6 +69,10 @@ def configure_copilot(
         env["MLFLOW_EXPERIMENT_ID"] = str(experiment_id)
     if experiment_name:
         env["MLFLOW_EXPERIMENT_NAME"] = experiment_name
+    if trace_location:
+        env["MLFLOW_TRACE_LOCATION"] = trace_location
+    if sql_warehouse_id:
+        env["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = sql_warehouse_id
 
     config = {
         "hooks": {
@@ -147,6 +155,8 @@ def get_copilot_status(project_root: Path | None = None) -> CopilotTracingStatus
             tracking_uri=env.get("MLFLOW_TRACKING_URI"),
             experiment_id=env.get("MLFLOW_EXPERIMENT_ID"),
             experiment_name=env.get("MLFLOW_EXPERIMENT_NAME"),
+            trace_location=env.get("MLFLOW_TRACE_LOCATION"),
+            sql_warehouse_id=env.get("MLFLOW_TRACING_SQL_WAREHOUSE_ID"),
         )
     except Exception:
         return CopilotTracingStatus(enabled=False, config_path=str(cfg_path))
@@ -329,9 +339,10 @@ def run_copilot_session_start() -> None:
 def run_copilot_stop(project_root: Path | None = None) -> None:
     """Handle Copilot Stop hook input on stdin and export trace to MLflow."""
     from claudetracing.setup import load_tracing_env
+    from claudetracing.uc import activate_hook_experiment
 
     root = (project_root or Path.cwd()).resolve()
-    load_tracing_env(root)
+    load_tracing_env(root, agent="copilot")
 
     if os.environ.get("COPILOT_TRACE_DISABLED") == "1":
         print(json.dumps({"continue": True}))
@@ -343,7 +354,6 @@ def run_copilot_stop(project_root: Path | None = None) -> None:
             get_logger,
             is_tracing_enabled,
             process_transcript,
-            setup_mlflow,
         )
     except ImportError:
         print(json.dumps({"continue": True}))
@@ -358,7 +368,7 @@ def run_copilot_stop(project_root: Path | None = None) -> None:
         if hook_file_path and Path(hook_file_path).exists():
             hf = Path(hook_file_path)
             try:
-                setup_mlflow()
+                activate_hook_experiment()
                 while hf.exists():
                     read_mtime = hf.stat().st_mtime
                     hook_data = json.loads(hf.read_text(encoding="utf-8"))
@@ -428,7 +438,7 @@ def run_copilot_stop(project_root: Path | None = None) -> None:
 
         converted_path = convert_copilot_transcript(transcript_path)
         try:
-            setup_mlflow()
+            activate_hook_experiment()
             process_transcript(converted_path, session_id)
         finally:
             Path(converted_path).unlink(missing_ok=True)

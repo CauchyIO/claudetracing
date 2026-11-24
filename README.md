@@ -52,6 +52,45 @@ traces init --agent all --tracking-uri http://localhost:5000 --yes
 `--agent` accepts `all`, `both` (Claude + Codex), `claude`, `codex`, `copilot` (`ghcp`), or `agy` (`antigravity`).
 Experiment names default to `/Workspace/Shared/<repo>` on Databricks and `<repo>` elsewhere; override with `-e <name>` or `--experiment-id <id>`.
 
+## Unity Catalog trace tables
+
+On Databricks, traces can be stored in Unity Catalog tables instead of the experiment. Databricks ingests them through its OTLP endpoint (Zerobus Ingest), so no collector or streaming job is needed.
+
+```bash
+traces init --agent all --profile my-workspace \
+  -e /Workspace/Shared/coding-agents \
+  --trace-location observability.agents \
+  --sql-warehouse-id $WAREHOUSE_ID --yes
+```
+
+- `--trace-location catalog.schema[.table_prefix]`: with two parts, the experiment ID becomes the table prefix. `init` creates or links the experiment to that prefix once, reads the link back, and only then writes every agent's config with the resolved three-part `catalog.schema.prefix`.
+- `--sql-warehouse-id`: used for provisioning and reads. Defaults to `$MLFLOW_TRACING_SQL_WAREHOUSE_ID`, then the project config, then a warehouse discovered in the workspace (running ones first).
+- The catalog and schema must exist. You need table-create rights on the schema and `CAN USE` on the warehouse.
+- An experiment already linked to a different location is reported as a conflict and never relinked. If linking fails, the experiment is kept and a rerun picks up where it stopped.
+- Every `init` variant (`traces codex|copilot|agy init`) takes both flags. The Copilot and Antigravity hooks check the experiment's link before each export and export nothing if it no longer matches.
+
+`traces search` reads the configured location automatically. Pass `--trace-location` to search another one; `catalog.schema` searches the older schema-wide tables. `--trace-id` accepts `trace:/catalog.schema.prefix/<hex>`, a raw 32-hex ID (qualified with the selected location), or a legacy `tr-...` ID.
+
+### Mirroring historical traces
+
+`traces mirror` copies existing traces into a UC location. It keeps their OTel trace and span IDs, timings, tags (`mlflow.user`, git, files, tokens), and session metadata, and records the source trace ID as `claudetracing.mirror.*` metadata.
+
+```bash
+# From a live experiment into a new destination experiment
+traces mirror --profile my-workspace \
+  --source-experiment /Workspace/Shared/linear \
+  --target-experiment /Workspace/Shared/linear-uc \
+  --trace-location observability.agents.linear --sql-warehouse-id $WAREHOUSE_ID
+
+# Check an export offline (no Databricks calls)
+traces mirror --from-jsonl traces.jsonl --trace-location observability.agents.linear --dry-run -f json
+```
+
+- Sources: `--source-experiment`, `--source-experiment-id`, or `--from-jsonl` (pick exactly one). `--from-jsonl` reads native `Trace.to_json()` rows or `mlflow_export` rows (`info`, `request`, `response`, `spans`).
+- Every source row is validated before anything is written. Exports whose spans are serialization stubs are rejected unless you pass `--rehydrate-missing` (fetch the original spans by trace ID, from `--source-tracking-uri`) or `--reconstruct-stubs` (rebuild a root plus child span tree from span IDs and names, marked `claudetracing.mirror.reconstructed`).
+- Each trace is read back and compared span by span before it counts as verified. Progress is checkpointed in SQLite (`--checkpoint`, default `$XDG_STATE_HOME/claudetracing/`), so a rerun skips verified traces.
+- Exit codes: `0` if every trace is verified or was already present (traces still in progress are deferred to a later run), `1` for invalid rows, conflicts, or unconfirmed writes (the report is still printed), `2` for bad arguments.
+
 ## Commands
 
 ```bash
@@ -67,7 +106,10 @@ traces search                       # Recent traces for this project
 traces search --hours 24 -l 20      # Last 24h, limit 20
 traces search --since 2026-10-01    # Since ISO date/timestamp
 traces search --trace-id <id>       # Single trace by ID
+traces search --trace-location c.s.p  # Search a Unity Catalog location
 traces search -f [summary|json|context|tools]
+
+traces mirror --trace-location c.s.p --from-jsonl <file>  # Copy traces into UC
 ```
 
 ## What gets written

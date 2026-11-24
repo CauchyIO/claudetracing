@@ -20,10 +20,7 @@ def test_configure_codex_creates_project_files(tmp_path: Path, monkeypatch):
     project.mkdir()
 
     config_path, tracing_path = configure_codex(
-        project,
-        tracking_uri="http://localhost:5000",
-        experiment_id="12",
-        trace_location="main.genai.traces",
+        project, tracking_uri="http://localhost:5000", experiment_id="12"
     )
 
     assert config_path == project / ".codex" / "config.toml"
@@ -36,7 +33,6 @@ def test_configure_codex_creates_project_files(tmp_path: Path, monkeypatch):
     assert tracing_data == {
         "trackingUri": "http://localhost:5000",
         "experimentId": "12",
-        "traceLocation": "main.genai.traces",
     }
 
     status = get_codex_status(project)
@@ -44,7 +40,44 @@ def test_configure_codex_creates_project_files(tmp_path: Path, monkeypatch):
     assert status.scope == "project"
     assert status.tracking_uri == "http://localhost:5000"
     assert status.experiment_id == "12"
-    assert status.trace_location == "main.genai.traces"
+    assert status.trace_location is None
+
+
+def test_configure_codex_uc_round_trips_prefix_and_warehouse(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _, tracing_path = configure_codex(
+        project,
+        tracking_uri="databricks://work",
+        experiment_id="4242",
+        trace_location="main.agents.4242",
+        sql_warehouse_id="wh-1",
+    )
+    assert json.loads(tracing_path.read_text(encoding="utf-8")) == {
+        "trackingUri": "databricks://work",
+        "experimentId": "4242",
+        "traceLocation": "main.agents.4242",
+        "sqlWarehouseId": "wh-1",
+    }
+    status = get_codex_status(project)
+    assert (status.trace_location, status.sql_warehouse_id) == (
+        "main.agents.4242",
+        "wh-1",
+    )
+
+    # Hand-written snake_case keys are read as well.
+    tracing_path.write_text(
+        json.dumps(
+            {
+                "tracking_uri": "databricks",
+                "trace_location": "a.b.7",
+                "sql_warehouse_id": "wh-2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    status = get_codex_status(project)
+    assert (status.trace_location, status.sql_warehouse_id) == ("a.b.7", "wh-2")
 
 
 def test_configure_codex_preserves_existing_toml_comments_and_tables(tmp_path: Path):

@@ -190,3 +190,133 @@ def test_search_since_trailing_z(tmp_path: Path, monkeypatch):
         ["search", "--since", "2026-10-15T00:00:00Z", "-e", "z-test-exp"],
     )
     assert res.exit_code == 0
+
+
+UC = "main.agents.linear"
+
+
+def _seed_uc_trace(tmp_path: Path) -> str:
+    """Put one V4 trace into the fake workspace through the real mirror writer."""
+    from claudetracing.mirror import mirror_traces
+
+    otel_hex = "d" * 32
+    row = {
+        "info": {
+            "trace_id": f"tr-{otel_hex}",
+            "experiment_id": "1",
+            "request_time": 1773866596515,
+            "execution_duration": 10,
+            "state": "OK",
+            "tags": {"mlflow.user": "dev@example.com"},
+            "trace_metadata": {"mlflow.trace.session": "s-1"},
+        },
+        "request": "hi",
+        "response": "ok",
+        "spans": [
+            {
+                "span_id": "00000000000000d1",
+                "name": "claude_code_conversation",
+                "_serialize_error": "x",
+            },
+            {
+                "span_id": "00000000000000d2",
+                "name": "tool_Read",
+                "_serialize_error": "x",
+            },
+        ],
+    }
+    bundle = tmp_path / "seed.jsonl"
+    bundle.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    report = mirror_traces(
+        from_jsonl=bundle,
+        reconstruct_stubs=True,
+        trace_location=UC,
+        tracking_uri="databricks",
+        sql_warehouse_id="wh-running",
+        checkpoint=tmp_path / "cp.sqlite",
+    )
+    assert report.traces_verified == 1
+    return otel_hex
+
+
+def test_uc_search_explicit_implicit_and_direct_get(
+    tmp_path: Path, monkeypatch, fake_databricks
+):
+    import pytest
+
+    monkeypatch.chdir(tmp_path)
+    otel_hex = _seed_uc_trace(tmp_path)
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "databricks")
+
+    res = runner.invoke(
+        app,
+        [
+            "search",
+            "--trace-location",
+            UC,
+            "--sql-warehouse-id",
+            "wh-running",
+            "-f",
+            "json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    (trace,) = json.loads(res.stdout)
+    assert trace["info"]["trace_id"] == f"trace:/{UC}/{otel_hex}"
+    assert (trace["info"]["trace_location"], trace["info"]["experiment_id"]) == (
+        UC,
+        None,
+    )
+    assert trace["info"]["trace_metadata"]["mlflow.trace.session"] == "s-1"
+    assert "tool_Read" in [s["name"] for s in trace["spans"]]
+    request = fake_databricks.search_requests[-1]
+    assert request["locations"][0]["uc_table_prefix"]["table_prefix"] == "linear"
+    assert request["sql_warehouse_id"] == "wh-running"
+    assert fake_databricks.batch_get_requests[-1]["sql_warehouse_id"] == "wh-running"
+    assert (
+        "MLFLOW_TRACING_SQL_WAREHOUSE_ID" not in os.environ
+    )  # bound only for the call
+
+    # Implicit: the configured location wins over the ambient experiment.
+    monkeypatch.setenv("MLFLOW_TRACE_LOCATION", UC)
+    monkeypatch.setenv("MLFLOW_EXPERIMENT_ID", "999")
+    monkeypatch.setenv("MLFLOW_TRACING_SQL_WAREHOUSE_ID", "wh-running")
+    client = TracingClient()
+    assert len(client.search_traces_by_time(hours=24)) == 1
+    assert fake_databricks.search_requests[-1]["filter"].startswith(
+        "trace.timestamp_ms >= "
+    )
+    assert fake_databricks.search_requests[-1]["order_by"] == ["timestamp_ms DESC"]
+    assert client.get_trace(otel_hex).info.trace_id == f"trace:/{UC}/{otel_hex}"
+
+    with pytest.raises(ValueError, match="belongs to"):
+        client.get_trace(f"trace:/{UC}/{otel_hex}", trace_location="main.agents.other")
+    with pytest.raises(ValueError, match="not both"):
+        client.search_traces(experiment_id="1", trace_location=UC)
+    assert (
+        runner.invoke(app, ["search", "--trace-location", UC, "-e", "x"]).exit_code == 2
+    )
+
+
+def test_two_part_configured_location_resolves_the_experiment_binding(
+    monkeypatch, fake_databricks
+):
+    import pytest
+
+    linked = fake_databricks.add_experiment("/Shared/linked")
+    fake_databricks.link(linked, f"main.agents.{linked}")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "databricks")
+    monkeypatch.setenv("MLFLOW_TRACE_LOCATION", "main.agents")
+    monkeypatch.setenv("MLFLOW_EXPERIMENT_ID", linked)
+    assert TracingClient().resolve_locations() == [f"main.agents.{linked}"]
+
+    unlinked = fake_databricks.add_experiment("/Shared/unlinked")
+    monkeypatch.setenv("MLFLOW_EXPERIMENT_ID", unlinked)
+    with pytest.raises(ValueError, match="traces init"):
+        TracingClient().resolve_locations()
+    # An explicit experiment still searches that experiment.
+    assert TracingClient().resolve_locations(experiment_id=unlinked) == [unlinked]
+    # A schema-wide historical search is only ever explicit.
+    assert TracingClient(trace_location="main.agents").resolve_locations() == [
+        "main.agents"
+    ]

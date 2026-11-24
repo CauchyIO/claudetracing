@@ -377,3 +377,139 @@ def test_get_databricks_profiles(tmp_path: Path, monkeypatch):
         {"name": "DEFAULT", "host": "https://dbc-1.cloud.databricks.com"},
         {"name": "work", "host": "https://dbc-2.cloud.databricks.com"},
     ]
+
+
+def test_uc_init_binds_once_and_configures_all_four_agents(
+    tmp_path: Path, monkeypatch, fake_databricks
+):
+    """One verified UC binding is distributed (three-part prefix + warehouse) to every agent."""
+    from typer.testing import CliRunner
+
+    from claudetracing.cli import app
+    from claudetracing.setup import disable_all_project_tracing, get_all_agent_statuses
+
+    monkeypatch.chdir(tmp_path)
+    rc = run_setup(
+        agent="all",
+        profile="work",
+        trace_location="main.agents",
+        sql_warehouse_id="wh-running",
+        yes=True,
+    )
+    assert rc == 0
+    (exp_id,) = fake_databricks.experiments
+    prefix = f"main.agents.{exp_id}"
+    assert fake_databricks.link_requests == [exp_id]
+
+    claude_env = json.loads((tmp_path / ".claude" / "settings.json").read_text())["env"]
+    assert claude_env["MLFLOW_TRACE_LOCATION"] == prefix
+    assert claude_env["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] == "wh-running"
+    assert claude_env["MLFLOW_EXPERIMENT_ID"] == exp_id
+    codex_cfg = json.loads((tmp_path / ".codex" / "mlflow-tracing.json").read_text())
+    assert codex_cfg == {
+        "trackingUri": "databricks://work",
+        "experimentId": exp_id,
+        "traceLocation": prefix,
+        "sqlWarehouseId": "wh-running",
+    }
+
+    claude_st, codex_st, copilot_st, agy_st = get_all_agent_statuses(tmp_path)
+    assert claude_st["trace_location"] == prefix
+    for st in (codex_st, copilot_st, agy_st):
+        assert (st.trace_location, st.sql_warehouse_id) == (prefix, "wh-running")
+
+    out = CliRunner().invoke(app, ["status"]).stdout
+    assert out.count(f"Trace location: {prefix}") == 4
+    assert out.count("SQL warehouse: wh-running") == 4
+
+    disable_all_project_tracing(tmp_path)
+    claude_after, codex_after, copilot_after, agy_after = get_all_agent_statuses(
+        tmp_path
+    )
+    assert (claude_after["trace_location"], claude_after["sql_warehouse_id"]) == (
+        None,
+        None,
+    )
+    for st in (codex_after, copilot_after, agy_after):
+        assert (st.trace_location, st.sql_warehouse_id) == (None, None)
+
+
+def test_single_agent_uc_init_by_id_keeps_server_name(
+    tmp_path: Path, monkeypatch, fake_databricks
+):
+    from typer.testing import CliRunner
+
+    from claudetracing.cli import app
+
+    monkeypatch.chdir(tmp_path)
+    exp_id = fake_databricks.add_experiment("/Shared/existing")
+    res = CliRunner().invoke(
+        app,
+        [
+            "copilot", "init", "--experiment-id", exp_id, "--trace-location", "main.agents",
+            "--sql-warehouse-id", "wh-running", "--yes",
+        ],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    assert list(fake_databricks.experiments) == [exp_id]
+    hook_env = json.loads(
+        (tmp_path / ".github" / "hooks" / "mlflow-tracing.json").read_text()
+    )["hooks"]["Stop"][0]["env"]
+    assert hook_env["MLFLOW_EXPERIMENT_NAME"] == "/Shared/existing"
+    assert hook_env["MLFLOW_TRACE_LOCATION"] == f"main.agents.{exp_id}"
+
+
+def test_uc_init_rejects_non_databricks_and_keeps_config_on_failed_link(
+    tmp_path: Path, monkeypatch, fake_databricks
+):
+    monkeypatch.chdir(tmp_path)
+    assert (
+        run_setup(
+            agent="claude",
+            tracking_uri="http://localhost:5000",
+            trace_location="main.agents",
+            yes=True,
+        )
+        == 1
+    )
+    assert not (tmp_path / ".claude").exists()
+
+    create_settings_file(profile=None, experiment_path="kept", project_root=tmp_path)
+    before = (tmp_path / ".claude" / "settings.json").read_text()
+    fake_databricks.fail_link = "link refused"
+    rc = run_setup(
+        agent="all",
+        profile="work",
+        trace_location="main.agents",
+        sql_warehouse_id="wh-running",
+        yes=True,
+    )
+    assert rc == 1
+    assert (tmp_path / ".claude" / "settings.json").read_text() == before
+    assert not (tmp_path / ".codex").exists()
+
+
+def test_hook_env_is_scoped_to_its_own_agent(tmp_path: Path):
+    """A Copilot hook must not be redirected by the Claude config of the same project."""
+    from claudetracing.copilot import configure_copilot
+    from claudetracing.setup import read_tracing_env
+
+    create_settings_file(
+        profile=None,
+        experiment_path="claude-exp",
+        project_root=tmp_path,
+        tracking_uri="https://claude.example.com",
+        trace_location="main.claude.p",
+    )
+    configure_copilot(
+        project_root=tmp_path,
+        tracking_uri="https://copilot.example.com",
+        experiment_id="5",
+    )
+    assert (
+        read_tracing_env(tmp_path)["MLFLOW_TRACKING_URI"]
+        == "https://claude.example.com"
+    )
+    scoped = read_tracing_env(tmp_path, agent="copilot")
+    assert scoped["MLFLOW_TRACKING_URI"] == "https://copilot.example.com"
+    assert "MLFLOW_TRACE_LOCATION" not in scoped

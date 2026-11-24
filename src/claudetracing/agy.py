@@ -6,7 +6,7 @@ import re
 import sys
 import tempfile
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 AGY_HOOK_NAME = "mlflow-tracing"
 AGY_HOOK_CMD_STOP = (
@@ -39,6 +39,16 @@ class AgyTracingConfig(BaseModel):
         validation_alias=AliasChoices("trackingToken", "tracking_token"),
         serialization_alias="trackingToken",
     )
+    trace_location: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("traceLocation", "trace_location"),
+        serialization_alias="traceLocation",
+    )
+    sql_warehouse_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("sqlWarehouseId", "sql_warehouse_id"),
+        serialization_alias="sqlWarehouseId",
+    )
 
 
 class AgyTracingStatus(BaseModel):
@@ -50,6 +60,8 @@ class AgyTracingStatus(BaseModel):
     tracking_uri: str | None = None
     experiment_id: str | None = None
     experiment_name: str | None = None
+    trace_location: str | None = None
+    sql_warehouse_id: str | None = None
 
 
 def agy_dir(project_root: Path | None = None) -> Path:
@@ -72,6 +84,8 @@ def configure_agy(
     experiment_id: str | None = None,
     experiment_name: str | None = None,
     tracking_token: str | None = None,
+    trace_location: str | None = None,
+    sql_warehouse_id: str | None = None,
 ) -> tuple[Path, Path]:
     """Configure Antigravity (.agents/hooks.json and .agents/mlflow-tracing.json)."""
     root = (project_root or Path.cwd()).resolve()
@@ -105,6 +119,8 @@ def configure_agy(
         experiment_id=str(experiment_id) if experiment_id else None,
         experiment_name=experiment_name,
         tracking_token=tracking_token,
+        trace_location=trace_location,
+        sql_warehouse_id=sql_warehouse_id,
     )
     tracing_file.write_text(
         json.dumps(cfg.model_dump(by_alias=True, exclude_none=True), indent=2) + "\n",
@@ -135,27 +151,24 @@ def get_agy_status(project_root: Path | None = None) -> AgyTracingStatus:
         except Exception:
             hook_enabled = False
 
-    tracking_uri: str | None = None
-    experiment_id: str | None = None
-    experiment_name: str | None = None
+    cfg: AgyTracingConfig | None = None
     if tracing_file.exists():
         try:
             cfg = AgyTracingConfig.model_validate_json(
                 tracing_file.read_text(encoding="utf-8")
             )
-            tracking_uri = cfg.tracking_uri
-            experiment_id = cfg.experiment_id
-            experiment_name = cfg.experiment_name
-        except Exception:
-            pass
+        except ValidationError as e:
+            print(f"Warning: ignoring invalid {tracing_file}: {e}", file=sys.stderr)
 
     return AgyTracingStatus(
-        enabled=bool(hook_enabled and tracking_uri),
+        enabled=bool(hook_enabled and cfg and cfg.tracking_uri),
         hooks_path=str(hooks_file),
         tracing_config_path=str(tracing_file),
-        tracking_uri=tracking_uri,
-        experiment_id=experiment_id,
-        experiment_name=experiment_name,
+        tracking_uri=cfg.tracking_uri if cfg else None,
+        experiment_id=cfg.experiment_id if cfg else None,
+        experiment_name=cfg.experiment_name if cfg else None,
+        trace_location=cfg.trace_location if cfg else None,
+        sql_warehouse_id=cfg.sql_warehouse_id if cfg else None,
     )
 
 
@@ -401,6 +414,7 @@ def convert_agy_transcript(
 def run_agy_stop(project_root: Path | None = None) -> None:
     """Handle Antigravity Stop hook input on stdin and export trace to MLflow."""
     from claudetracing.setup import load_tracing_env
+    from claudetracing.uc import activate_hook_experiment
 
     raw = sys.stdin.read().strip()
     hook_data: dict = {}
@@ -421,14 +435,13 @@ def run_agy_stop(project_root: Path | None = None) -> None:
         else:
             root = Path.cwd().resolve()
 
-    load_tracing_env(root)
+    load_tracing_env(root, agent="agy")
 
     try:
         from mlflow.claude_code.tracing import (
             get_logger,
             is_tracing_enabled,
             process_transcript,
-            setup_mlflow,
         )
     except ImportError:
         print(json.dumps({"decision": "stop"}))
@@ -451,7 +464,7 @@ def run_agy_stop(project_root: Path | None = None) -> None:
 
         converted_path = convert_agy_transcript(transcript_path, model_name=model_name)
         try:
-            setup_mlflow()
+            activate_hook_experiment()
             process_transcript(converted_path, conversation_id)
         finally:
             Path(converted_path).unlink(missing_ok=True)
