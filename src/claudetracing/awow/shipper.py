@@ -314,7 +314,9 @@ class Shipper:
         try:
             for chunk in reader.read(session, row.position):
                 children.extend(chunk.children)
-                prepared = [self._prepare(row, d, token, report) for d in chunk.drafts]
+                prepared = [
+                    self._prepare(row, reg, d, token, report) for d in chunk.drafts
+                ]
                 serialized, refs = self._number(row, prepared, batch)
                 added = sum(len(x.encode("utf-8")) + 1 for x in serialized)
                 if (
@@ -346,9 +348,15 @@ class Shipper:
 
     # ---- steps ---------------------------------------------------------------------------------
     def _prepare(
-        self, row: StreamRow, d: Draft, token: str, report: StreamReport
+        self,
+        row: StreamRow,
+        reg: Registration,
+        d: Draft,
+        token: str,
+        report: StreamReport,
     ) -> tuple[dict[str, Any], Draft]:
         """Scrub the payload and store it blob-first when it is over 2 KiB. Sequence numbers come later."""
+        keep_meta = reg.content_mode == "retained" and reg.blob_backend != "byoc_s3"
         step: dict[str, Any] = {
             "seq": None,
             "parent_step_seq": None,
@@ -360,7 +368,7 @@ class Shipper:
             "tool_use_id": d.tool_use_id,
             "mcp_server": d.mcp_server,
             "skill_name": d.skill_name,
-            "files_touched": sorted(set(d.files_touched)),
+            "files_touched": sorted(set(d.files_touched)) if keep_meta else [],
             "exit_code": d.exit_code,
             "is_error": d.is_error,
             "duration_ms": d.duration_ms,
@@ -373,19 +381,22 @@ class Shipper:
             "synopsis": None,
             "inline_text": None,
             "blob": None,
-            "attributes": d.attributes,
+            "attributes": d.attributes if keep_meta else {},
         }
-        if d.text:
+        if d.text and reg.content_mode == "retained":
             scrubbed, key_material = scrub_payload(d.text)
             step["payload_class"] = (
                 "secret_bearing" if key_material else PAYLOAD_CLASS[d.kind]
             )
-            step["synopsis"] = scrubbed[:SYNOPSIS_MAX_CHARS]
             raw = scrubbed.encode("utf-8")
-            if len(raw) <= INLINE_TEXT_MAX_BYTES:
-                step["inline_text"] = scrubbed
+            if reg.blob_backend == "byoc_s3":
+                step["blob"] = self._blob(row, reg, raw, token, report)
             else:
-                step["blob"] = self._blob(row, raw, token, report)
+                step["synopsis"] = scrubbed[:SYNOPSIS_MAX_CHARS]
+                if len(raw) <= INLINE_TEXT_MAX_BYTES:
+                    step["inline_text"] = scrubbed
+                else:
+                    step["blob"] = self._blob(row, reg, raw, token, report)
         return step, d
 
     def _number(
@@ -418,7 +429,12 @@ class Shipper:
         return out, refs
 
     def _blob(
-        self, row: StreamRow, raw: bytes, token: str, report: StreamReport
+        self,
+        row: StreamRow,
+        reg: Registration,
+        raw: bytes,
+        token: str,
+        report: StreamReport,
     ) -> dict[str, Any]:
         content_sha = hashlib.sha256(raw).hexdigest()
         cached = self.journal.blob(self.endpoint, row.root_id, content_sha)
@@ -433,6 +449,8 @@ class Shipper:
             data=data,
             sha256=hashlib.sha256(data).hexdigest(),
             uncompressed_bytes=len(raw),
+            raw=raw,
+            reg=reg,
         )
         self.journal.put_blob(self.endpoint, row.root_id, content_sha, ref)
         report.blobs_uploaded += 1
@@ -514,7 +532,7 @@ class Shipper:
         try:
             self.client.ingest(token, op.envelope)
         except DoorError as e:
-            if e.code != "append_token_expired":
+            if e.code not in ("append_token_expired", "append_token_refused"):
                 raise
             token = self._register(row, session, meta).append_token
             self.client.ingest(token, op.envelope)
@@ -535,7 +553,12 @@ class Shipper:
             try:
                 token = self._send(row, session, meta, op, token)
             except DoorError as e:
-                if e.code in ("seq_mismatch", "blobs_missing"):
+                if e.code in (
+                    "seq_mismatch",
+                    "seq_gap",
+                    "blobs_missing",
+                    "blob_missing",
+                ):
                     _logger.warning(
                         "stream %s: journaled batch %s refused on replay (%s); rebuilding from the source",
                         row.trace_id,
@@ -543,10 +566,10 @@ class Shipper:
                         e,
                     )
                     self.journal.drop_pending(self.endpoint, row.trace_id)
-                    if e.code == "blobs_missing":
+                    if e.code in ("blobs_missing", "blob_missing"):
                         self.journal.forget_blobs(self.endpoint, row.root_id)
                     return token
-                if e.code == "operation_conflict":
+                if e.code in ("operation_conflict", "operation_reused"):
                     row.halted = f"operation {op.operation_id} conflicts with the door's copy: {e}"
                     self.journal.save_stream(row)
                     _logger.error("stream %s halted: %s", row.trace_id, row.halted)

@@ -524,6 +524,7 @@ name = "claudetracing"
 version = "0.8.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "mlflow" },
     { name = "pydantic" },
     { name = "tomlkit" },
@@ -543,6 +544,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=41.0" },
     { name = "mlflow", specifier = ">=3.17.1" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "tomlkit", specifier = ">=0.13" },

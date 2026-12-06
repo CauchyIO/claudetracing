@@ -21,6 +21,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
+    "cryptography>=41.0",
     "mlflow>=3.17.1",
     "pydantic>=2.0",
     "typer>=0.9",

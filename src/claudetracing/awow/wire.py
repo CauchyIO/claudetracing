@@ -28,7 +28,10 @@ Three calls, JSON over TLS, all under ``<endpoint>`` (e.g. ``https://traces.mesh
     ``schema_rejected`` (422), ``append_token_expired`` (401).
 """
 
+import base64
 from dataclasses import dataclass
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -36,6 +39,9 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
+import zlib
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 _logger = logging.getLogger(__name__)
 
@@ -63,6 +69,26 @@ class Registration:
     next_seq: int
     position: dict[str, Any]
     append_token: str
+    root_id: str | None = None
+    bucket: str | None = None
+    blob_backend: str | None = None
+    content_mode: str = "retained"
+    seal: dict[str, Any] | None = None
+
+
+def _seal_awtb1(raw: bytes, reg: Registration) -> tuple[str, bytes]:
+    """Seal scrubbed UTF-8 bytes under the server-issued root SealGrant (AWTB1 zlib + AES-256-GCM)."""
+    assert reg.seal is not None and reg.root_id is not None and reg.bucket is not None
+    addr_key = base64.b64decode(reg.seal["address_key"])
+    dek = base64.b64decode(reg.seal["dek"])
+    address = hmac.new(addr_key, raw, hashlib.sha256).digest()
+    aad = (
+        f"awow:trace:blob:{reg.seal['tenant_id']}:{reg.bucket}:{reg.root_id}:{address.hex()}"
+    ).encode("utf-8")
+    header = b"AWTB1\x01"
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(dek).encrypt(nonce, zlib.compress(raw), aad + header)
+    return address.hex(), header + nonce + ciphertext
 
 
 def _timeout() -> float | None:
@@ -136,6 +162,13 @@ class DoorClient:
             next_seq=int(answer["next_seq"]),
             position=dict(answer.get("position") or {}),
             append_token=str(answer["append_token"]),
+            root_id=str(answer["root_id"]) if answer.get("root_id") else None,
+            bucket=str(answer["bucket"]) if answer.get("bucket") else None,
+            blob_backend=(
+                str(answer["blob_backend"]) if answer.get("blob_backend") else None
+            ),
+            content_mode=str(answer.get("content_mode") or "retained"),
+            seal=dict(answer["seal"]) if isinstance(answer.get("seal"), dict) else None,
         )
 
     def put_blob(
@@ -147,8 +180,37 @@ class DoorClient:
         data: bytes,
         sha256: str,
         uncompressed_bytes: int,
+        raw: bytes | None = None,
+        reg: Registration | None = None,
     ) -> dict[str, Any]:
-        """Store one zstd payload (blob first, before any step references it). Returns its ``ref``."""
+        """Store one payload (blob first, before any step references it). Returns its ``ref``."""
+        if reg is not None and reg.blob_backend is not None:
+            plain = raw if raw is not None else data
+            if reg.seal is not None:
+                addr_hex, envelope = _seal_awtb1(plain, reg)
+                presigned = self._post_json(
+                    "blobs/presign",
+                    {
+                        "hmac": addr_hex,
+                        "byte_length": len(envelope),
+                        "uncompressed_bytes": len(plain),
+                    },
+                    token=append_token,
+                )
+                self._call(
+                    str(presigned.get("method") or "PUT"),
+                    str(presigned["url"]),
+                    token=None,
+                    body=envelope,
+                )
+                return dict(presigned["ref"])
+            return self._call(
+                "PUT",
+                f"{self.endpoint}/blobs",
+                token=append_token,
+                body=plain,
+                headers={"Content-Type": "text/plain; charset=utf-8"},
+            )
         negotiate = {
             "root_id": root_id,
             "trace_id": trace_id,
@@ -197,4 +259,4 @@ class DoorClient:
             body=envelope,
             headers={"Content-Type": "application/json"},
         )
-        return dict(answer["receipt"])
+        return dict(answer.get("receipt") or answer)
