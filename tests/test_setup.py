@@ -257,7 +257,13 @@ def test_run_setup_all_agents_and_disable_all(tmp_path: Path, monkeypatch):
     assert settings["enabledPlugins"]["mlflow-tracing@mlflow-plugins"] is True
 
     removed = disable_all_project_tracing(tmp_path)
-    assert removed == {"claude": True, "codex": True, "copilot": True, "agy": True}
+    assert removed == {
+        "claude": True,
+        "codex": True,
+        "copilot": True,
+        "agy": True,
+        "awow": False,
+    }
 
 
 def test_gitignore_updated_and_idempotent(tmp_path: Path):

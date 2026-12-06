@@ -92,7 +92,10 @@ def _is_owned_notify(notify_value: object) -> bool:
         return False
     items = [str(x) for x in notify_value]
     return any(
-        "mlflow-codex" in item or "claudetracing.codex" in item for item in items
+        "mlflow-codex" in item
+        or "claudetracing.codex" in item
+        or item == "codex-notify"
+        for item in items
     )
 
 
@@ -321,34 +324,48 @@ def disable_codex(
 
 
 def run_codex_hook(payload: str, project_root: Path | None = None) -> int:
-    """Populate tracing environment variables and delegate to `mlflow-codex notify-hook`."""
+    """Handle one Codex ``notify`` turn: ship it to the AWOW endpoint (when configured) and hand it to
+    `mlflow-codex notify-hook` (unless the project ships to AWOW only)."""
     from claudetracing.setup import load_tracing_env
 
     if not payload or not payload.strip():
         return 0
 
-    cwd = project_root
-    if cwd is None:
-        try:
-            data = json.loads(payload)
-            if isinstance(data, dict) and data.get("cwd"):
-                cwd = Path(str(data["cwd"]))
-        except Exception:
-            pass
-
+    data = json.loads(payload)
+    data = data if isinstance(data, dict) else {}
+    cwd = project_root or (Path(str(data["cwd"])) if data.get("cwd") else None)
     root = (cwd or Path.cwd()).resolve()
     load_tracing_env(root, agent="codex")
 
+    from claudetracing.awow.endpoint import load_endpoint_config
+
+    rc = 0
+    endpoint = load_endpoint_config(root)
+    if endpoint is not None and "codex" in endpoint.agents:
+        from claudetracing.awow.run import NotConfigured, run_ship_hook
+
+        try:
+            run_ship_hook("codex", {**data, "cwd": str(root)}, detach=True)
+        except NotConfigured as e:
+            # MLflow is an independent target: report the AWOW gap and still hand the turn over.
+            print(
+                f"claudetracing: AWOW shipping skipped for {root}: {e}", file=sys.stderr
+            )
+            rc = 1
+
+    mlflow_cfg, _, _ = load_codex_tracing_config(root)
+    if endpoint is not None and mlflow_cfg is None:
+        return rc
     binary = shutil.which("mlflow-codex")
     if not binary:
-        return 0
+        return rc
 
     proc = subprocess.run(
         [binary, "notify-hook", payload],
         cwd=root,
         env=os.environ.copy(),
     )
-    return proc.returncode
+    return proc.returncode or rc
 
 
 if __name__ == "__main__":

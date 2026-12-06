@@ -6,7 +6,7 @@
 [![CI](https://github.com/CauchyIO/claudetracing/actions/workflows/ci.yml/badge.svg)](https://github.com/CauchyIO/claudetracing/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/CauchyIO/claudetracing/branch/master/graph/badge.svg)](https://codecov.io/gh/CauchyIO/claudetracing)
 
-CLI to set up MLflow tracing for Claude Code, Codex, GitHub Copilot, and Antigravity (`agy`).
+CLI to set up tracing for Claude Code, Codex, GitHub Copilot, and Antigravity (`agy`): MLflow, Unity Catalog, and the AWOW v2 trace endpoint (which also takes OpenCode, Pi and Gemini CLI).
 
 ## Why this exists
 
@@ -91,6 +91,34 @@ traces mirror --from-jsonl traces.jsonl --trace-location observability.agents.li
 - Each trace is read back and compared span by span before it counts as verified. Progress is checkpointed in SQLite (`--checkpoint`, default `$XDG_STATE_HOME/claudetracing/`), so a rerun skips verified traces.
 - Exit codes: `0` if every trace is verified or was already present (traces still in progress are deferred to a later run), `1` for invalid rows, conflicts, or unconfirmed writes (the report is still printed), `2` for bad arguments.
 
+## AWOW v2 trace endpoint
+
+`--endpoint` ships complete session transcripts to an AWOW v2 trace ingest endpoint. You can use it alone or alongside the MLflow and Unity Catalog flags above.
+
+```bash
+# AWOW only (no MLflow server is assumed)
+traces init --agent all --endpoint https://traces.example:8444/api/v2/traces --endpoint-token $AWOW_TOKEN --yes
+
+# AWOW alongside a Unity Catalog location
+traces init --agent all --profile my-workspace --trace-location observability.agents \
+  --endpoint https://traces.example:8444/api/v2/traces --yes
+```
+
+- **Hooks**: Claude Code (`Stop`/`SubagentStop` in the background, `SessionEnd` in line so headless `claude -p` lands its tail), Codex `notify`, Copilot, and Antigravity run `traces ship-hook`. OpenCode, Pi and Gemini CLI have no hook here; `traces ship` sweeps their stores.
+- **What ships**: every record of the local transcript, including subagent transcripts linked to the call that spawned them, and the full text of spilled tool output (Claude Code `tool-results/`, Antigravity `steps/<n>/output.txt`, OpenCode `tool-output/`, Pi's bash logs). A spill file is read only from its harness's own spill folder and never through a symlink.
+- **Before anything leaves the machine**: credentials are removed with the `uc_traces` scrubbers, line by line, and private-key blocks are removed whole. Payloads over 2 KiB are zstd-compressed and stored in the BlobStore before the step that references them.
+- **Durability**: every batch is written to a local journal (`$XDG_STATE_HOME/claudetracing/awow-journal.sqlite`) before it is sent, under an `operation_id`. A run that dies replays the same batch next time. `traces ship` also checks each stream against the endpoint and re-ships any tail the endpoint lost. A record that cannot be read halts its stream; `traces status` shows it, and the record is not skipped.
+- **Headless**: set `AWOW_TRACES_ENDPOINT` and `AWOW_TRACES_TOKEN`. A launcher can link the sessions it starts with `AWOW_PARENT_TRACE_ID` (and `AWOW_PARENT_STEP_SEQ`, `AWOW_ROOT_TRACE_ID`). `AWOW_TRACES_HTTP_TIMEOUT` caps each HTTP call in seconds; there is no client timeout by default.
+
+```bash
+traces ship                          # Sweep this project's sessions (all configured agents)
+traces ship --agent pi               # Sweep one agent
+traces ship --agent codex --path <rollout.jsonl> --seal
+traces atif --agent opencode ses_<id>  # Print a session as an ATIF v1.8 trajectory (also pi, gemini)
+```
+
+The wire contract is in [docs/adr/001-awow-v2-endpoint.md](docs/adr/001-awow-v2-endpoint.md).
+
 ## Commands
 
 ```bash
@@ -110,6 +138,9 @@ traces search --trace-location c.s.p  # Search a Unity Catalog location
 traces search -f [summary|json|context|tools]
 
 traces mirror --trace-location c.s.p --from-jsonl <file>  # Copy traces into UC
+
+traces ship                         # Ship sessions to the AWOW endpoint
+traces atif --agent pi <file>       # Session as ATIF v1.8
 ```
 
 ## What gets written
@@ -120,6 +151,7 @@ traces mirror --trace-location c.s.p --from-jsonl <file>  # Copy traces into UC
 | Codex | `.codex/config.toml` | `.codex/mlflow-tracing.json` | Requires `npm i -g @mlflow/codex` |
 | Copilot | `.github/hooks/mlflow-tracing.json` | `.github/hooks/mlflow-tracing.local.json` | Runs `traces copilot-hook` on stop |
 | Antigravity | `.agents/hooks.json` | `.agents/mlflow-tracing.json` | Runs `traces agy-hook` on stop |
+| AWOW endpoint | `.claudetracing/endpoint.json` plus the hooks above | `.claudetracing/endpoint.local.json` | Token only in the local file |
 
 ## Releasing
 

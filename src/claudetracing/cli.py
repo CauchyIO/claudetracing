@@ -9,7 +9,8 @@ import typer
 from claudetracing import __version__
 
 app = typer.Typer(
-    help="Standardized MLflow tracing setup and CLI for Claude Code, Codex, GitHub Copilot, and Antigravity (agy)"
+    help="Standardized tracing setup and CLI for Claude Code, Codex, GitHub Copilot, and Antigravity (agy): "
+    "MLflow, Unity Catalog, and the AWOW v2 trace endpoint (which also takes OpenCode, Pi and Gemini CLI)."
 )
 codex_app = typer.Typer(help="Configure Codex CLI tracing (@mlflow/codex conventions)")
 app.add_typer(codex_app, name="codex")
@@ -45,82 +46,102 @@ def version_cmd() -> None:
     typer.echo(f"claudetracing {__version__}")
 
 
-@app.command()
-def init(
-    agent: str | None = typer.Option(
-        None,
-        "--agent",
-        "-a",
-        help="Agent(s) to configure: 'all', 'both', 'claude', 'codex', 'copilot', or 'agy' (prompted if omitted).",
-    ),
-    tracking_uri: str | None = typer.Option(
-        None,
-        "--tracking-uri",
-        "-u",
-        help="MLflow tracking URI (e.g., 'databricks', 'http://localhost:5000', 'https://mlflow.example.com').",
-    ),
-    profile: str | None = typer.Option(
-        None,
-        "--profile",
-        "-p",
-        help="Databricks CLI/OAuth profile from ~/.databrickscfg.",
-    ),
-    spn: bool = typer.Option(
-        False,
-        "--spn",
-        help="Configure headless service-principal auth (credentials come from DATABRICKS_HOST/CLIENT_ID/CLIENT_SECRET).",
-    ),
-    experiment: str | None = typer.Option(
-        None,
-        "--experiment",
-        "-e",
-        help="MLflow experiment name or Databricks workspace path.",
-    ),
-    experiment_id: str | None = typer.Option(
-        None,
-        "--experiment-id",
-        help="Explicit MLflow experiment ID.",
-    ),
-    token: str | None = typer.Option(
-        None,
-        "--token",
-        help="Bearer token (MLFLOW_TRACKING_TOKEN) for a self-hosted MLflow server.",
-    ),
-    trace_location: str | None = typer.Option(
-        None,
-        "--trace-location",
-        help="Unity Catalog trace location 'catalog.schema[.table_prefix]'. Two parts use the experiment ID as the prefix.",
-    ),
-    sql_warehouse_id: str | None = typer.Option(
-        None,
-        "--sql-warehouse-id",
-        help="SQL warehouse for Unity Catalog provisioning and reads (default: $MLFLOW_TRACING_SQL_WAREHOUSE_ID, project config, or auto-discovered).",
-    ),
-    yes: bool = typer.Option(
-        False,
-        "--yes",
-        "-y",
-        help="Skip interactive prompts and use supplied flags or defaults.",
-    ),
-):
-    """Initialize MLflow tracing for coding agents in the current project."""
-    from claudetracing.setup import VALID_AGENTS, AgentChoice, run_setup
+# Options shared by `traces init` and `traces codex|copilot|agy init`.
+_AGENT_OPT = typer.Option(
+    None,
+    "--agent",
+    "-a",
+    help="Agent(s) to configure: 'all', 'both', 'claude', 'codex', 'copilot', or 'agy' (prompted if omitted).",
+)
+_TRACKING_URI_OPT = typer.Option(
+    None,
+    "--tracking-uri",
+    "-u",
+    help="MLflow tracking URI (e.g., 'databricks', 'http://localhost:5000', 'https://mlflow.example.com').",
+)
+_PROFILE_OPT = typer.Option(
+    None, "--profile", "-p", help="Databricks CLI/OAuth profile from ~/.databrickscfg."
+)
+_SPN_OPT = typer.Option(
+    False,
+    "--spn",
+    help="Configure headless service-principal auth (credentials come from DATABRICKS_HOST/CLIENT_ID/CLIENT_SECRET).",
+)
+_EXPERIMENT_OPT = typer.Option(
+    None,
+    "--experiment",
+    "-e",
+    help="MLflow experiment name or Databricks workspace path.",
+)
+_EXPERIMENT_ID_OPT = typer.Option(
+    None, "--experiment-id", help="Explicit MLflow experiment ID."
+)
+_TOKEN_OPT = typer.Option(
+    None,
+    "--token",
+    help="Bearer token (MLFLOW_TRACKING_TOKEN) for a self-hosted MLflow server.",
+)
+_TRACE_LOCATION_OPT = typer.Option(
+    None,
+    "--trace-location",
+    help="Unity Catalog trace location 'catalog.schema[.table_prefix]'. Two parts use the experiment ID as the prefix.",
+)
+_SQL_WAREHOUSE_OPT = typer.Option(
+    None,
+    "--sql-warehouse-id",
+    help="SQL warehouse for Unity Catalog provisioning and reads (default: $MLFLOW_TRACING_SQL_WAREHOUSE_ID, project config, or auto-discovered).",
+)
+_ENDPOINT_OPT = typer.Option(
+    None,
+    "--endpoint",
+    help="AWOW v2 trace endpoint (e.g. https://traces.mesh:8444/api/v2/traces). Alone it configures AWOW only; with MLflow flags, both.",
+)
+_ENDPOINT_TOKEN_OPT = typer.Option(
+    None,
+    "--endpoint-token",
+    help="AWOW enrollment token, stored in the gitignored .claudetracing/endpoint.local.json (or set $AWOW_TRACES_TOKEN).",
+)
+_YES_OPT = typer.Option(
+    False,
+    "--yes",
+    "-y",
+    help="Skip interactive prompts and use supplied flags or defaults.",
+)
 
-    normalized_agent = agent
-    if normalized_agent == "ghcp":
-        normalized_agent = "copilot"
-    elif normalized_agent == "antigravity":
-        normalized_agent = "agy"
 
-    if normalized_agent is not None and normalized_agent not in VALID_AGENTS:
+def _normalize_agent(agent: str | None) -> str | None:
+    from claudetracing.setup import VALID_AGENTS
+
+    normalized = {"ghcp": "copilot", "antigravity": "agy"}.get(agent or "", agent)
+    if normalized is not None and normalized not in VALID_AGENTS:
         raise typer.BadParameter(
             f"Invalid --agent value. Choose from: {', '.join(VALID_AGENTS)}"
         )
+    return normalized
+
+
+@app.command()
+def init(
+    agent: str | None = _AGENT_OPT,
+    tracking_uri: str | None = _TRACKING_URI_OPT,
+    profile: str | None = _PROFILE_OPT,
+    spn: bool = _SPN_OPT,
+    experiment: str | None = _EXPERIMENT_OPT,
+    experiment_id: str | None = _EXPERIMENT_ID_OPT,
+    token: str | None = _TOKEN_OPT,
+    trace_location: str | None = _TRACE_LOCATION_OPT,
+    sql_warehouse_id: str | None = _SQL_WAREHOUSE_OPT,
+    endpoint: str | None = _ENDPOINT_OPT,
+    endpoint_token: str | None = _ENDPOINT_TOKEN_OPT,
+    yes: bool = _YES_OPT,
+):
+    """Initialize tracing for coding agents in the current project (MLflow, Unity Catalog and/or AWOW)."""
+    from claudetracing.setup import AgentChoice, run_setup
 
     raise SystemExit(
         run_setup(
             spn=spn,
-            agent=cast(AgentChoice | None, normalized_agent),
+            agent=cast(AgentChoice | None, _normalize_agent(agent)),
             tracking_uri=tracking_uri,
             profile=profile,
             experiment=experiment,
@@ -128,6 +149,8 @@ def init(
             tracking_token=token,
             trace_location=trace_location,
             sql_warehouse_id=sql_warehouse_id,
+            endpoint=endpoint,
+            endpoint_token=endpoint_token,
             yes=yes,
         )
     )
@@ -147,11 +170,35 @@ def _single_agent_init(
     token: str | None = None,
     spn: bool = False,
     sql_warehouse_id: str | None = None,
+    endpoint: str | None = None,
+    endpoint_token: str | None = None,
 ) -> None:
     from claudetracing.setup import LOCAL_DEFAULT_URI, AgentChoice, run_setup
 
     if profile and tracking_uri:
         raise typer.BadParameter("Use --profile or --tracking-uri, not both")
+
+    mlflow_flags = bool(
+        spn
+        or profile
+        or tracking_uri
+        or trace_location
+        or experiment
+        or experiment_id
+        or token
+    )
+    if endpoint and not mlflow_flags:
+        if not yes:
+            typer.echo(f"Project: {Path.cwd().resolve()}\nAWOW endpoint: {endpoint}")
+            typer.confirm(f"Ship {label} sessions to this endpoint?", abort=True)
+        raise SystemExit(
+            run_setup(
+                agent=cast(AgentChoice, target_agent),
+                endpoint=endpoint,
+                endpoint_token=endpoint_token,
+                yes=True,
+            )
+        )
 
     is_dbx = bool(
         spn
@@ -174,6 +221,8 @@ def _single_agent_init(
         )
         if trace_location:
             typer.echo(f"Trace location: {trace_location}")
+        if endpoint:
+            typer.echo(f"AWOW endpoint: {endpoint}")
         typer.confirm(f"Configure {label} tracing in {target_dir_desc}?", abort=True)
 
     raise SystemExit(
@@ -187,171 +236,71 @@ def _single_agent_init(
             tracking_token=token,
             trace_location=trace_location,
             sql_warehouse_id=sql_warehouse_id,
+            endpoint=endpoint,
+            endpoint_token=endpoint_token,
             yes=yes,
         )
     )
 
 
-@codex_app.command("init")
-def codex_init(
-    experiment: str | None = typer.Option(
-        None, "--experiment", "-e", help="MLflow experiment name/path"
-    ),
-    experiment_id: str | None = typer.Option(
-        None, "--experiment-id", help="Explicit MLflow experiment ID"
-    ),
-    tracking_uri: str | None = typer.Option(
-        None,
-        "--tracking-uri",
-        "-u",
-        help="MLflow tracking URI (defaults to http://localhost:5000)",
-    ),
-    profile: str | None = typer.Option(
-        None, "--profile", "-p", help="Databricks OAuth/CLI profile"
-    ),
-    trace_location: str | None = typer.Option(
-        None,
-        "--trace-location",
-        help="Unity Catalog trace location 'catalog.schema[.table_prefix]'. Two parts use the experiment ID as the prefix.",
-    ),
-    sql_warehouse_id: str | None = typer.Option(
-        None,
-        "--sql-warehouse-id",
-        help="SQL warehouse for Unity Catalog provisioning and reads (default: $MLFLOW_TRACING_SQL_WAREHOUSE_ID, project config, or auto-discovered).",
-    ),
-    token: str | None = typer.Option(
-        None, "--token", help="Bearer token (MLFLOW_TRACKING_TOKEN)"
-    ),
-    spn: bool = typer.Option(
-        False, "--spn", help="Configure headless service-principal auth"
-    ),
-    yes: bool = typer.Option(
-        False, "--yes", "-y", help="Skip interactive confirmation"
-    ),
-):
-    """Configure Codex CLI tracing (.codex/config.toml and .codex/mlflow-tracing.json)."""
-    _single_agent_init(
-        "codex",
-        "Codex",
-        "./.codex/",
-        experiment,
-        experiment_id,
-        tracking_uri,
-        profile,
-        trace_location,
-        yes,
-        token=token,
-        spn=spn,
-        sql_warehouse_id=sql_warehouse_id,
-    )
+def _register_single_agent_init(
+    sub_app: typer.Typer, agent: str, label: str, target_dir_desc: str, doc: str
+) -> None:
+    def command(
+        experiment: str | None = _EXPERIMENT_OPT,
+        experiment_id: str | None = _EXPERIMENT_ID_OPT,
+        tracking_uri: str | None = _TRACKING_URI_OPT,
+        profile: str | None = _PROFILE_OPT,
+        trace_location: str | None = _TRACE_LOCATION_OPT,
+        sql_warehouse_id: str | None = _SQL_WAREHOUSE_OPT,
+        token: str | None = _TOKEN_OPT,
+        spn: bool = _SPN_OPT,
+        endpoint: str | None = _ENDPOINT_OPT,
+        endpoint_token: str | None = _ENDPOINT_TOKEN_OPT,
+        yes: bool = _YES_OPT,
+    ) -> None:
+        _single_agent_init(
+            agent,
+            label,
+            target_dir_desc,
+            experiment,
+            experiment_id,
+            tracking_uri,
+            profile,
+            trace_location,
+            yes,
+            token=token,
+            spn=spn,
+            sql_warehouse_id=sql_warehouse_id,
+            endpoint=endpoint,
+            endpoint_token=endpoint_token,
+        )
+
+    command.__doc__ = doc
+    sub_app.command("init")(command)
 
 
-@copilot_app.command("init")
-def copilot_init(
-    experiment: str | None = typer.Option(
-        None, "--experiment", "-e", help="MLflow experiment name/path"
-    ),
-    experiment_id: str | None = typer.Option(
-        None, "--experiment-id", help="Explicit MLflow experiment ID"
-    ),
-    tracking_uri: str | None = typer.Option(
-        None,
-        "--tracking-uri",
-        "-u",
-        help="MLflow tracking URI (defaults to http://localhost:5000)",
-    ),
-    profile: str | None = typer.Option(
-        None, "--profile", "-p", help="Databricks OAuth/CLI profile"
-    ),
-    trace_location: str | None = typer.Option(
-        None,
-        "--trace-location",
-        help="Unity Catalog trace location 'catalog.schema[.table_prefix]'. Two parts use the experiment ID as the prefix.",
-    ),
-    sql_warehouse_id: str | None = typer.Option(
-        None,
-        "--sql-warehouse-id",
-        help="SQL warehouse for Unity Catalog provisioning and reads (default: $MLFLOW_TRACING_SQL_WAREHOUSE_ID, project config, or auto-discovered).",
-    ),
-    token: str | None = typer.Option(
-        None, "--token", help="Bearer token (MLFLOW_TRACKING_TOKEN)"
-    ),
-    spn: bool = typer.Option(
-        False, "--spn", help="Configure headless service-principal auth"
-    ),
-    yes: bool = typer.Option(
-        False, "--yes", "-y", help="Skip interactive confirmation"
-    ),
-):
-    """Configure GitHub Copilot tracing (.github/hooks/mlflow-tracing.json)."""
-    _single_agent_init(
-        "copilot",
-        "GitHub Copilot",
-        "./.github/hooks/",
-        experiment,
-        experiment_id,
-        tracking_uri,
-        profile,
-        trace_location,
-        yes,
-        token=token,
-        spn=spn,
-        sql_warehouse_id=sql_warehouse_id,
-    )
-
-
-@agy_app.command("init")
-def agy_init(
-    experiment: str | None = typer.Option(
-        None, "--experiment", "-e", help="MLflow experiment name/path"
-    ),
-    experiment_id: str | None = typer.Option(
-        None, "--experiment-id", help="Explicit MLflow experiment ID"
-    ),
-    tracking_uri: str | None = typer.Option(
-        None,
-        "--tracking-uri",
-        "-u",
-        help="MLflow tracking URI (defaults to http://localhost:5000)",
-    ),
-    profile: str | None = typer.Option(
-        None, "--profile", "-p", help="Databricks OAuth/CLI profile"
-    ),
-    trace_location: str | None = typer.Option(
-        None,
-        "--trace-location",
-        help="Unity Catalog trace location 'catalog.schema[.table_prefix]'. Two parts use the experiment ID as the prefix.",
-    ),
-    sql_warehouse_id: str | None = typer.Option(
-        None,
-        "--sql-warehouse-id",
-        help="SQL warehouse for Unity Catalog provisioning and reads (default: $MLFLOW_TRACING_SQL_WAREHOUSE_ID, project config, or auto-discovered).",
-    ),
-    token: str | None = typer.Option(
-        None, "--token", help="Bearer token (MLFLOW_TRACKING_TOKEN)"
-    ),
-    spn: bool = typer.Option(
-        False, "--spn", help="Configure headless service-principal auth"
-    ),
-    yes: bool = typer.Option(
-        False, "--yes", "-y", help="Skip interactive confirmation"
-    ),
-):
-    """Configure Google Antigravity (agy) tracing (.agents/hooks.json and .agents/mlflow-tracing.json)."""
-    _single_agent_init(
-        "agy",
-        "Antigravity (agy)",
-        "./.agents/",
-        experiment,
-        experiment_id,
-        tracking_uri,
-        profile,
-        trace_location,
-        yes,
-        token=token,
-        spn=spn,
-        sql_warehouse_id=sql_warehouse_id,
-    )
+_register_single_agent_init(
+    codex_app,
+    "codex",
+    "Codex",
+    "./.codex/",
+    "Configure Codex CLI tracing (.codex/config.toml and .codex/mlflow-tracing.json).",
+)
+_register_single_agent_init(
+    copilot_app,
+    "copilot",
+    "GitHub Copilot",
+    "./.github/hooks/",
+    "Configure GitHub Copilot tracing (.github/hooks/mlflow-tracing.json).",
+)
+_register_single_agent_init(
+    agy_app,
+    "agy",
+    "Antigravity (agy)",
+    "./.agents/",
+    "Configure Google Antigravity (agy) tracing (.agents/hooks.json and .agents/mlflow-tracing.json).",
+)
 
 
 @app.command("copilot-hook", hidden=True)
@@ -373,6 +322,152 @@ def agy_hook_cmd():
     from claudetracing.agy import run_agy_stop
 
     run_agy_stop()
+
+
+def _awow_logging() -> None:
+    import logging
+    import sys
+
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    logger = logging.getLogger("claudetracing.awow")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
+
+@app.command()
+def ship(
+    agent: list[str] = typer.Option(
+        [],
+        "--agent",
+        "-a",
+        help="Agent(s) to sweep: claude, codex, copilot, agy, opencode, pi, gemini (default: the project's endpoint agents).",
+    ),
+    path: str | None = typer.Option(
+        None,
+        "--path",
+        help="Ship one session file (with exactly one --agent); OpenCode sessions are <opencode.db>#<ses_id>.",
+    ),
+    project: Path | None = typer.Option(
+        None,
+        "--project",
+        help="Project root whose endpoint config and sessions to use (default: cwd).",
+    ),
+    seal: bool = typer.Option(
+        False, "--seal", help="Mark the shipped session as ended."
+    ),
+):
+    """Ship local agent sessions to the AWOW v2 endpoint (new bytes only; stranded batches are replayed)."""
+    from claudetracing.awow.endpoint import ALL_AGENTS
+    from claudetracing.awow.registry import session_from_path
+    from claudetracing.awow.run import (
+        NotConfigured,
+        describe,
+        require_config,
+        ship_sessions,
+        sweep,
+    )
+
+    _awow_logging()
+    root = (project or Path.cwd()).resolve()
+    unknown = [a for a in agent if a not in ALL_AGENTS]
+    if unknown:
+        raise typer.BadParameter(
+            f"Unknown agent(s) {unknown}. Choose from: {', '.join(ALL_AGENTS)}"
+        )
+    try:
+        cfg = require_config(root)
+    except NotConfigured as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1) from e
+    if path:
+        if len(agent) != 1:
+            raise typer.BadParameter("--path needs exactly one --agent")
+        reports = ship_sessions(
+            cfg, [session_from_path(agent[0], Path(path))], seal=seal
+        )
+    else:
+        reports = sweep(cfg, root, tuple(agent) or cfg.agents)
+    for report in reports:
+        typer.echo(describe(report))
+    if not reports:
+        typer.echo("Nothing to ship.")
+    if any(r.halted for r in reports):
+        raise typer.Exit(1)
+
+
+@app.command("ship-hook", hidden=True)
+def ship_hook_cmd(
+    agent: str = typer.Argument(..., help="claude, codex, copilot or agy"),
+    detach: bool = typer.Option(
+        False, "--detach", help="Ship in a background process."
+    ),
+):
+    """Internal hook handler: ship the session a harness hook reports on."""
+    import sys
+
+    from claudetracing.awow.run import (
+        NotConfigured,
+        describe,
+        parse_hook_input,
+        run_ship_hook,
+    )
+
+    _awow_logging()
+    try:
+        reports = run_ship_hook(
+            agent, parse_hook_input(sys.stdin.read()), detach=detach
+        )
+    except NotConfigured as e:
+        typer.echo(f"claudetracing: {e}", err=True)
+        raise typer.Exit(1) from e
+    for report in reports:
+        typer.echo(describe(report), err=True)
+    # Antigravity and Copilot read a decision from a Stop hook's stdout, as their MLflow hooks print.
+    if agent == "agy":
+        typer.echo('{"decision": "stop"}')
+    elif agent == "copilot":
+        typer.echo('{"continue": true}')
+    if any(r.halted for r in reports):
+        raise typer.Exit(1)
+
+
+@app.command("codex-notify", hidden=True)
+def codex_notify_cmd(
+    payload: str = typer.Argument("", help="The JSON Codex appends to `notify`."),
+):
+    """Internal Codex notify handler: AWOW shipping plus the @mlflow/codex hand-off."""
+    from claudetracing.codex import run_codex_hook
+
+    raise SystemExit(run_codex_hook(payload))
+
+
+@app.command("atif")
+def atif_cmd(
+    agent: str = typer.Option(..., "--agent", "-a", help="opencode, pi or gemini"),
+    session: str = typer.Argument(
+        ...,
+        help="Pi or Gemini CLI session file, or OpenCode <opencode.db>#<ses_id> (or ses_<id>).",
+    ),
+):
+    """Print one OpenCode, Pi or Gemini CLI session as an ATIF v1.8 trajectory (validated)."""
+    import json
+
+    from claudetracing.awow.atif import validate
+    from claudetracing.awow.registry import atif_export
+
+    try:
+        doc = atif_export(agent, session)
+    except ValueError as e:
+        raise typer.BadParameter(str(e)) from e
+    errors = validate(doc)
+    if errors:
+        for error in errors:
+            typer.echo(f"ATIF: {error}", err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(doc, indent=2, ensure_ascii=False))
 
 
 def _echo_uc(trace_location: str | None, sql_warehouse_id: str | None) -> None:
@@ -448,6 +543,33 @@ def status():
     else:
         typer.echo("Antigravity (agy): not configured")
 
+    from claudetracing.awow.endpoint import load_endpoint_config
+
+    typer.echo("")
+    endpoint = load_endpoint_config(root)
+    if endpoint is None:
+        typer.echo("AWOW endpoint: not configured")
+        return
+    from claudetracing.awow.journal import Journal
+
+    typer.echo(f"AWOW endpoint: {endpoint.endpoint}")
+    typer.echo(f"  Agents: {', '.join(endpoint.agents)}")
+    typer.echo(
+        f"  Token: {'from ' + endpoint.token_source if endpoint.token_source else 'MISSING (set AWOW_TRACES_TOKEN)'}"
+    )
+    journal = Journal()
+    try:
+        counts = journal.counts(endpoint.endpoint)
+        typer.echo(
+            f"  Journal: {counts['streams']} streams, {counts['sealed']} sealed, "
+            f"{counts['pending']} batches awaiting a receipt, {counts['halted']} halted"
+        )
+        for row in journal.streams(endpoint.endpoint):
+            if row.halted:
+                typer.echo(f"  HALTED {row.harness} {row.native_key}: {row.halted}")
+    finally:
+        journal.close()
+
 
 @app.command()
 def disable():
@@ -467,6 +589,8 @@ def disable():
         typer.echo("Disabled GitHub Copilot tracing.")
     if removed["agy"]:
         typer.echo("Disabled Antigravity (agy) tracing.")
+    if removed["awow"]:
+        typer.echo("Disabled AWOW endpoint shipping.")
 
 
 @app.command()

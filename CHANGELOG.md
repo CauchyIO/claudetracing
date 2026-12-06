@@ -2,6 +2,16 @@
 
 What each claudetracing release changed, newest first. The pull request that bumps the version in `pyproject.toml` (`uv version --bump patch|minor|major`) adds its section here. When the bump lands on `master`, CI publishes the package to PyPI and creates the GitHub release with that section as its body.
 
+## v0.8.0
+
+- New `--endpoint` (and `--endpoint-token`) on `traces init` and `traces codex|copilot|agy init` ships complete transcripts to an AWOW v2 trace endpoint. You can use it alone or beside MLflow / Unity Catalog. One committed `.claudetracing/endpoint.json` plus a gitignored token file; hooks for Claude Code, Codex, Copilot and Antigravity.
+- New `traces ship` sweeps a project's sessions. It replays batches whose receipt never arrived (same `operation_id`) and re-ships any tail the endpoint lost. A durable SQLite journal holds a byte cursor for JSONL transcripts and a snapshot watermark for OpenCode SQLite and Gemini CLI documents.
+- Credentials are scrubbed client-side with the `uc_traces` scrubbers before hashing or upload. Payloads over 2 KiB go zstd-compressed to the BlobStore before the step that references them; batches stay under the 4 MiB envelope cap.
+- Spilled tool output is shipped in full, read only from each harness's own spill folder: Claude Code `tool-results/`, Antigravity `steps/<n>/output.txt`, OpenCode `tool-output/`, Pi's bash logs. Subagents are linked to the call that spawned them: Claude Code `subagents/`, Codex `spawn_agent` threads, Antigravity `invoke_subagent`, OpenCode `task` sessions, and Copilot `parentToolCallId`.
+- ATIF v1.8 adapters for OpenCode, Pi and Gemini CLI follow Harbor's mapping. `traces atif` prints a validated trajectory. Pi keeps every branch of its session tree.
+- `traces codex|copilot|agy init` now share one option set with `traces init`.
+- Adds `zstandard` as a direct dependency.
+
 ## v0.7.0
 
 - Unity Catalog trace tables for all four agents: `traces init` and `traces codex|copilot|agy init` take `--trace-location catalog.schema[.prefix]` and `--sql-warehouse-id`. The experiment is linked once and verified, then every agent gets the resolved three-part prefix and warehouse.

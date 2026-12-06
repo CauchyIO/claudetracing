@@ -6,6 +6,7 @@ This folder contains Architecture Decision Records (ADRs) documenting significan
 
 | ID | Title | Status |
 |----|-------|--------|
+| [001](001-awow-v2-endpoint.md) | AWOW v2 endpoint: wire contract and shipper decisions | Accepted |
 
 ## Creating a New ADR
 

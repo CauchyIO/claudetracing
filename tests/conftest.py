@@ -315,3 +315,19 @@ def fake_databricks(_fake_databricks_server, monkeypatch) -> Iterator[FakeDatabr
     yield fake
     _MLFLOW_TRACE_USER_DESTINATION.set(None)
     mlflow.set_tracking_uri(None)
+
+
+@pytest.fixture(scope="session")
+def _awow_door_server():
+    from awow_door import start_door
+
+    door, server = start_door()
+    yield door
+    server.shutdown()
+
+
+@pytest.fixture
+def awow_door(_awow_door_server):
+    """A fresh in-process AWOW v2 door (see tests/awow_door.py for what it does and does not prove)."""
+    _awow_door_server.reset()
+    return _awow_door_server

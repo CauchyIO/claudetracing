@@ -570,6 +570,7 @@ def update_gitignore(project_root: Path, *, yes: bool = False) -> bool:
         ".codex/mlflow-tracing.json",
         ".github/hooks/mlflow-tracing.local.json",
         ".agents/mlflow-tracing.json",
+        ".claudetracing/endpoint.local.json",
         "mlruns/",
     ]
     existing = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
@@ -785,13 +786,16 @@ def disable_project_tracing(
 def disable_all_project_tracing(
     project_root: Path | None = None,
 ) -> dict[str, bool]:
-    """Disable tracing for all 4 supported agents and return a dict of changed flags."""
+    """Disable tracing for all 4 MLflow agents and the AWOW endpoint; return a dict of changed flags."""
+    from claudetracing.awow.endpoint import disable_endpoint
+
     root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
     return {
         "claude": disable_claude_tracing(root),
         "codex": disable_codex(root),
         "copilot": disable_copilot(root),
         "agy": disable_agy(root),
+        "awow": disable_endpoint(root),
     }
 
 
@@ -1030,6 +1034,38 @@ def _setup_uc(
     )
 
 
+def _setup_endpoint(
+    project_root: Path,
+    agent: AgentChoice,
+    *,
+    endpoint: str,
+    endpoint_token: str | None,
+    yes: bool,
+) -> int:
+    """Point the selected agents at the AWOW v2 endpoint (alongside any MLflow configuration)."""
+    from claudetracing.awow.endpoint import TOKEN_ENV, agents_for, configure_endpoint
+
+    try:
+        written = configure_endpoint(
+            project_root,
+            endpoint=endpoint,
+            agents=agents_for(agent),
+            token=endpoint_token,
+        )
+    except ValueError as e:
+        print(f"{YELLOW}Error configuring the AWOW endpoint: {e}{RESET}")
+        return 1
+    for path in dict.fromkeys(written):
+        print(f"Configured AWOW endpoint: {path.relative_to(project_root)}")
+    if update_gitignore(project_root, yes=yes):
+        print("Updated .gitignore")
+    if not endpoint_token and not os.environ.get(TOKEN_ENV):
+        print(
+            f"{YELLOW}Note: no enrollment token stored. Set {TOKEN_ENV} or rerun with --endpoint-token.{RESET}"
+        )
+    return 0
+
+
 def run_setup(
     *,
     spn: bool = False,
@@ -1041,14 +1077,56 @@ def run_setup(
     tracking_token: str | None = None,
     trace_location: str | None = None,
     sql_warehouse_id: str | None = None,
+    endpoint: str | None = None,
+    endpoint_token: str | None = None,
     yes: bool = False,
 ) -> int:
-    """Run the interactive or flag-driven setup process."""
+    """Run the interactive or flag-driven setup process.
+
+    ``endpoint`` alone configures AWOW shipping only (no MLflow server is assumed); together with any
+    MLflow flag, MLflow / Unity Catalog is configured first and the endpoint is added alongside it.
+    """
     project_root = Path.cwd().resolve()
 
     if profile and tracking_uri:
         print("Error: Use --profile or --tracking-uri, not both.")
         return 1
+
+    if endpoint:
+        mlflow_requested = any(
+            (
+                spn,
+                tracking_uri,
+                profile,
+                experiment,
+                experiment_id,
+                tracking_token,
+                trace_location,
+            )
+        )
+        selected: AgentChoice = agent or ("both" if yes else _prompt_agent())
+        if mlflow_requested:
+            rc = run_setup(
+                spn=spn,
+                agent=selected,
+                tracking_uri=tracking_uri,
+                profile=profile,
+                experiment=experiment,
+                experiment_id=experiment_id,
+                tracking_token=tracking_token,
+                trace_location=trace_location,
+                sql_warehouse_id=sql_warehouse_id,
+                yes=yes,
+            )
+            if rc != 0:
+                return rc
+        return _setup_endpoint(
+            project_root,
+            selected,
+            endpoint=endpoint,
+            endpoint_token=endpoint_token,
+            yes=yes,
+        )
 
     # Non-interactive fast path when flags are supplied
     if yes or tracking_uri or profile or experiment or experiment_id:
@@ -1144,21 +1222,7 @@ def run_setup(
             print("Keeping existing tracing configuration. Nothing to do.")
             return 0
 
-    if agent is None:
-        agent_idx = prompt_choice(
-            "Which coding agent(s) do you want to configure?",
-            [
-                "All agents (Claude Code, Codex, Copilot, Antigravity)",
-                "Claude Code and Codex",
-                "Claude Code only",
-                "Codex only",
-                "GitHub Copilot (CLI / VS Code) only",
-                "Google Antigravity (agy) only",
-            ],
-        )
-        selected_agent = ("all", "both", "claude", "codex", "copilot", "agy")[agent_idx]
-    else:
-        selected_agent = agent
+    selected_agent = agent if agent is not None else _prompt_agent()
 
     if spn:
         return setup_spn(
@@ -1189,6 +1253,29 @@ def run_setup(
     if storage_type == 1:
         return setup_self_hosted(agent=selected_agent, tracking_token=tracking_token)
     return setup_local(agent=selected_agent)
+
+
+def _prompt_agent() -> AgentChoice:
+    agent_idx = prompt_choice(
+        "Which coding agent(s) do you want to configure?",
+        [
+            "All agents (Claude Code, Codex, Copilot, Antigravity)",
+            "Claude Code and Codex",
+            "Claude Code only",
+            "Codex only",
+            "GitHub Copilot (CLI / VS Code) only",
+            "Google Antigravity (agy) only",
+        ],
+    )
+    choices: tuple[AgentChoice, ...] = (
+        "all",
+        "both",
+        "claude",
+        "codex",
+        "copilot",
+        "agy",
+    )
+    return choices[agent_idx]
 
 
 def setup_spn(
