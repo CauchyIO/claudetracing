@@ -9,10 +9,9 @@ import pytest
 from claudetracing.awow.readers.claude import ClaudeReader, session_ref
 from claudetracing.awow.readers.spill import resolve
 from claudetracing.awow.scrub import (
-    ASSIGNMENT_MARKER,
     FIELD_MARKER,
     KEY_MARKER,
-    TOKEN_MARKER,
+    flag_credentials,
     scrub_credentials,
     scrub_payload,
 )
@@ -50,45 +49,31 @@ def test_uc_traces_acceptance_cases():
     assert scrub_credentials(None) is None
 
 
-# ---- payload granularity (the claudetracing difference) ------------------------------------------------
-def test_payloads_are_scrubbed_per_line_so_a_log_survives_its_one_credential():
-    log = (
-        "collected 12 items\n"
-        + CANARIES[3]
-        + "\nexport GH="
-        + CANARIES[1]
-        + "\n12 passed in 3.1s\n"
-    )
-    scrubbed, key = scrub_payload(log)
-    assert (
-        scrubbed
-        == f"collected 12 items\n{ASSIGNMENT_MARKER}\nexport {ASSIGNMENT_MARKER}\n12 passed in 3.1s\n"
-    )
-    assert not key
-    # uc_traces' whole-value rule would have erased the log entirely:
-    assert scrub_credentials(log) == FIELD_MARKER
+# ---- payload-level credential flagging (verbatim text, zero x = 1 clobbering) --------------------------
+@pytest.mark.parametrize("canary", CANARIES)
+def test_every_canary_is_flagged_without_mutating_payload_text(canary):
+    raw = f"note: {canary} end\n"
+    preserved, flagged = scrub_payload(raw)
+    assert preserved == raw and flagged
+    assert flag_credentials(raw)
 
 
-def test_a_pem_block_is_removed_whole_and_marks_the_step_secret_bearing():
+def test_ordinary_code_assignments_and_unicode_escapes_are_never_flagged():
+    code = "def foo():\n    x = 1\n    export ORDINARY_NAME=fixture-value\n    msg = 'payload \\\\u0041'\n"
+    preserved, flagged = scrub_payload(code)
+    assert preserved == code and not flagged
+    assert flag_credentials(code) == ()
+
+
+def test_pem_blocks_and_tokens_are_flagged_verbatim():
     body = "\n".join(["MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"] * 5)
     text = f"cat key.pem\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\ndone\n"
-    scrubbed, key = scrub_payload(text)
-    assert key and "MIIE" not in scrubbed
-    assert scrubbed == f"cat key.pem\n{KEY_MARKER}\ndone\n"
-
-
-def test_an_unterminated_pem_block_is_removed_to_the_end():
-    scrubbed, key = scrub_payload(
-        "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nmore\n"
-    )
-    assert key and scrubbed == f"before\n{KEY_MARKER}"
-
-
-def test_a_json_escaped_secret_stays_on_one_line_and_keeps_the_fail_closed_rule():
-    line = '{"stdout": "token: ' + CANARIES[0] + '\\nnext"}'
-    scrubbed, _ = scrub_payload(line)
-    assert CANARIES[0] not in scrubbed
-    assert scrub_payload("ok " + CANARIES[0])[0] == f"ok {TOKEN_MARKER}"
+    preserved, flagged = scrub_payload(text)
+    assert flagged and preserved == text
+    assert flag_credentials(text) == ("private_key",)
+    assert flag_credentials("ok " + CANARIES[0]) == ("api_token",)
+    assert flag_credentials(CANARIES[2]) == ("bearer_token",)
+    assert flag_credentials(CANARIES[3]) == ("secret_assignment",)
 
 
 # ---- spill resolution --------------------------------------------------------------------------------

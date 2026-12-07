@@ -31,7 +31,7 @@ from claudetracing.awow.model import (
     SourceRewritten,
     UnknownRecord,
 )
-from claudetracing.awow.scrub import scrub_payload
+from claudetracing.awow.scrub import flag_credentials
 from claudetracing.awow.wire import (
     ENVELOPE_CAP_BYTES,
     DoorClient,
@@ -404,17 +404,20 @@ class Shipper:
             "attributes": d.attributes if keep_meta else {},
         }
         if d.text and reg.content_mode == "retained":
-            scrubbed, key_material = scrub_payload(d.text)
-            step["payload_class"] = (
-                "secret_bearing" if key_material else PAYLOAD_CLASS[d.kind]
-            )
-            raw = scrubbed.encode("utf-8")
+            flags = flag_credentials(d.text)
+            step["payload_class"] = "secret_bearing" if flags else PAYLOAD_CLASS[d.kind]
+            if flags and keep_meta:
+                step["attributes"] = {
+                    **step["attributes"],
+                    "credential_flags": list(flags),
+                }
+            raw = d.text.encode("utf-8")
             if reg.blob_backend == "byoc_s3":
                 step["blob"] = self._blob(row, reg, raw, token, report)
             else:
-                step["synopsis"] = scrubbed[:SYNOPSIS_MAX_CHARS]
+                step["synopsis"] = d.text[:SYNOPSIS_MAX_CHARS]
                 if len(raw) <= INLINE_TEXT_MAX_BYTES:
-                    step["inline_text"] = scrubbed
+                    step["inline_text"] = d.text
                 else:
                     step["blob"] = self._blob(row, reg, raw, token, report)
         return step, d

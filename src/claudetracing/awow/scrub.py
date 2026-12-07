@@ -58,26 +58,37 @@ def _scrub_value(text: str) -> str:
     return SCRUB_TOKEN.sub(TOKEN_MARKER, text)
 
 
-# --- payload-level application (claudetracing) ------------------------------------------------------------
-# A PEM private-key block, through its END line; an unterminated block runs to the end of the payload.
-_PEM_BLOCK = re.compile(
-    r"(?i)-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
-    re.DOTALL,
+# --- payload-level credential flagging (claudetracing) ----------------------------------------------------
+# Raw trace payloads are preserved verbatim for authorized owner hydration and full-text search;
+# high-precision credential/key patterns flag the step `secret_bearing` (never ordinary `x = 1` code
+# lines or `\uXXXX` Unicode escapes).
+FLAG_SECRET_ASSIGNMENT = re.compile(
+    r"(?im)\b(?:[a-z0-9_]*[_-])?(?:password|passwd|pwd|client[-_]?secret|api[-_]?key|"
+    r"access[-_]?token|refresh[-_]?token|secret[-_]?key|private[-_]?key)\b[\x22\x27]?[ \t]*[:=][ \t]*[^\s\x22\x27,;)}\]]{4,}"
 )
 
 
-def scrub_payload(text: str) -> tuple[str, bool]:
-    """Scrub a payload of any size. Returns ``(scrubbed, carried_key_material)``.
+def flag_credentials(text: str | None) -> tuple[str, ...]:
+    """Detect high-precision credential or private-key material without mutating ``text``.
 
-    ``carried_key_material`` marks the step ``secret_bearing`` (uc_traces' sixth payload class), which
-    makes the session ``restricted`` on the server.
+    Returns ordered flag names (``private_key``, ``api_token``, ``bearer_token``, ``secret_assignment``),
+    empty when no credential material is present. Ordinary variable assignments (``x = 1``) and Unicode
+    escapes (``\\u0041``) are never flagged.
     """
-    carried_key = bool(SECRET_MATERIAL.search(text))
-    if carried_key:
-        text = _PEM_BLOCK.sub(KEY_MARKER, text)
-    lines = text.splitlines(keepends=True)
-    out: list[str] = []
-    for line in lines:
-        body = line.rstrip("\r\n")
-        out.append(_scrub_value(body) + line[len(body) :])
-    return "".join(out), carried_key
+    if not text:
+        return ()
+    flags: list[str] = []
+    if SECRET_MATERIAL.search(text):
+        flags.append("private_key")
+    if SCRUB_TOKEN.search(text):
+        flags.append("api_token")
+    if SCRUB_BEARER.search(text):
+        flags.append("bearer_token")
+    if FLAG_SECRET_ASSIGNMENT.search(text):
+        flags.append("secret_assignment")
+    return tuple(flags)
+
+
+def scrub_payload(text: str) -> tuple[str, bool]:
+    """Preserve ``text`` verbatim and return ``(text, has_credential_flags)``."""
+    return text, bool(flag_credentials(text))

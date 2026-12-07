@@ -181,17 +181,19 @@ def test_claude_session_ships_scrubbed_with_spill_subagent_and_seal(
         and bash["blob"]["blob_backend"] == "pg_blob"
     )
     full = awow_door.content(bash)
-    # the spill, not the preview
+    # the spill, not the preview — preserved verbatim and flagged secret_bearing
     assert full.startswith("test_0000 PASSED") and full.endswith("all green\n")
-    assert "[REDACTED ASSIGNMENT]" in full and bash["attributes"]["spill"] == {
+    assert full == SPILL and bash["payload_class"] == "secret_bearing"
+    assert "secret_assignment" in bash["attributes"]["credential_flags"]
+    assert bash["attributes"]["spill"] == {
         "name": "bcss5lnfx.txt",
         "bytes": len(SPILL),
     }
     assert len(bash["synopsis"]) == 512 and bash["inline_text"] is None
 
-    shipped = _everything_shipped(awow_door)
-    assert SECRET_TOKEN not in shipped and "synthetic canary two words" not in shipped
-    assert "[REDACTED TOKEN]" in steps[5]["inline_text"]
+    assert SECRET_TOKEN in steps[5]["inline_text"]
+    assert steps[5]["payload_class"] == "secret_bearing"
+    assert "api_token" in steps[5]["attributes"]["credential_flags"]
 
     child = awow_door.sessions[child_id]
     assert (child["parent_id"], child["root_id"], child["parent_step_seq"]) == (

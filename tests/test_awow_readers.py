@@ -258,8 +258,9 @@ def test_codex_rollout_nests_exec_commands_counts_tokens_once_and_links_the_spaw
         1500,
     )
     assert (
-        "[REDACTED ASSIGNMENT]" in result["inline_text"]
-        and SECRET_TOKEN not in result["inline_text"]
+        SECRET_TOKEN in result["inline_text"]
+        and result["payload_class"] == "secret_bearing"
+        and "api_token" in result["attributes"]["credential_flags"]
     )
 
     assert sum(s["input_tokens"] or 0 for s in steps) == 22881 - 13696

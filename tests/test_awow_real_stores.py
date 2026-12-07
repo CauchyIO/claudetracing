@@ -78,12 +78,11 @@ def test_newest_real_session_of_each_harness_ships_without_halting(
                     f"\n[{agent}] {r.harness} {r.steps} steps, {r.batches} batches, "
                     f"{r.blobs_uploaded} blobs (+{r.blobs_reused} reused)"
                 )
-    shipped = "\n".join(
-        (s.get("synopsis") or "") + (awow_door.content(s) or "")
-        for stream in awow_door.streams.values()
-        for s in stream.steps
-    )
-    assert "PRIVATE KEY-----\n" not in shipped
+    for stream in awow_door.streams.values():
+        for s in stream.steps:
+            body = (s.get("synopsis") or "") + (awow_door.content(s) or "")
+            if "PRIVATE KEY-----\n" in body:
+                assert s["payload_class"] == "secret_bearing"
     for agent in ("pi", "opencode"):
         if agent in sessions:
             ref = sessions[agent]
