@@ -104,8 +104,12 @@ traces init --agent all --profile my-workspace --trace-location observability.ag
   --endpoint https://traces.example:8444/api/v2/traces --yes
 ```
 
-- **Hooks**: Claude Code (`Stop`/`SubagentStop` in the background, `SessionEnd` in line so headless `claude -p` lands its tail), Codex `notify`, Copilot, and Antigravity run `traces ship-hook`. OpenCode, Pi and Gemini CLI have no hook here; `traces ship` sweeps their stores.
+- **Hooks**: Claude Code (`Stop`/`SubagentStop` in the background, `SessionEnd` in line so headless `claude -p` lands its tail), Copilot, and Antigravity run `traces ship-hook`. OpenCode, Pi and Gemini CLI have no hook here; `traces ship` sweeps their stores.
+- **Codex hooks**: `traces init` adds `SessionStart`, `Stop`, `SubagentStop` and `SessionEnd` handlers to `$CODEX_HOME/hooks.json`. Each runs `ship-hook codex --detach` with Codex's JSON on stdin. They detach because Codex gives `SessionEnd` at most 3 seconds. `SubagentStop` ships the parent rollout first and then the child that `agent_transcript_path` names. A `hooks.json` hook is user-level: it fires in every project and does nothing where no `.claudetracing/endpoint.json` sits at or above the working directory. Codex runs a hook only after you approve it in `/hooks`. `traces status` and `traces init` show which claudetracing hooks are trusted, untrusted or modified. claudetracing never approves them itself. Until you approve them, the legacy `notify` (`traces codex-notify`) still ships each finished turn and hands it to `mlflow-codex`. Both triggers ship the same streams under one lock.
 - **What ships**: every record of the local transcript, including subagent transcripts linked to the call that spawned them, and the full text of spilled tool output (Claude Code `tool-results/`, Antigravity `steps/<n>/output.txt`, OpenCode `tool-output/`, Pi's bash logs). A spill file is read only from its harness's own spill folder and never through a symlink.
+- **Codex subagents**: every ship looks up a thread's children in Codex's thread index (`state_5.sqlite` under `sqlite_home` / `$CODEX_SQLITE_HOME` / `$CODEX_HOME`). That covers spawned threads (`thread_spawn_edges`) and guardian reviewer threads, which only their own `session_meta.parent_thread_id` links to the parent. A child that keeps running after its parent's spawn record shipped is still followed.
+- **Provenance**: every session registers with `cwd`, `repo_url` (credentials stripped), `git_branch` and `git_sha`. Codex records these at session start, and Claude Code records the branch. Missing values come from git as it was when the session started: the HEAD reflog entry at `started_at`, not today's HEAD. If the reflog does not reach back that far, the commit is left unset. Antigravity's working directory comes from its `history.jsonl`.
+- **Claude Code accounts**: sweeps read `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.claude-<account>` and `~/.claude-accounts/<account>`.
 - **Before anything leaves the machine**: credentials are removed with the `uc_traces` scrubbers, line by line, and private-key blocks are removed whole. Payloads over 2 KiB are zstd-compressed and stored in the BlobStore before the step that references them.
 - **Durability**: every batch is written to a local journal (`$XDG_STATE_HOME/claudetracing/awow-journal.sqlite`) before it is sent, under an `operation_id`. A run that dies replays the same batch next time. `traces ship` also checks each stream against the endpoint and re-ships any tail the endpoint lost. A record that cannot be read halts its stream; `traces status` shows it, and the record is not skipped.
 - **Headless**: set `AWOW_TRACES_ENDPOINT` and `AWOW_TRACES_TOKEN`. A launcher can link the sessions it starts with `AWOW_PARENT_TRACE_ID` (and `AWOW_PARENT_STEP_SEQ`, `AWOW_ROOT_TRACE_ID`). `AWOW_TRACES_HTTP_TIMEOUT` caps each HTTP call in seconds; there is no client timeout by default.
@@ -113,7 +117,7 @@ traces init --agent all --profile my-workspace --trace-location observability.ag
 ```bash
 traces ship                          # Sweep this project's sessions (all configured agents)
 traces ship --agent pi               # Sweep one agent
-traces ship --agent codex --path <rollout.jsonl> --seal
+traces ship --agent codex --path <parent.jsonl> --path <child.jsonl> --seal
 traces atif --agent opencode ses_<id>  # Print a session as an ATIF v1.8 trajectory (also pi, gemini)
 ```
 
@@ -151,7 +155,7 @@ traces atif --agent pi <file>       # Session as ATIF v1.8
 | Codex | `.codex/config.toml` | `.codex/mlflow-tracing.json` | Requires `npm i -g @mlflow/codex` |
 | Copilot | `.github/hooks/mlflow-tracing.json` | `.github/hooks/mlflow-tracing.local.json` | Runs `traces copilot-hook` on stop |
 | Antigravity | `.agents/hooks.json` | `.agents/mlflow-tracing.json` | Runs `traces agy-hook` on stop |
-| AWOW endpoint | `.claudetracing/endpoint.json` plus the hooks above | `.claudetracing/endpoint.local.json` | Token only in the local file |
+| AWOW endpoint | `.claudetracing/endpoint.json` plus the hooks above | `.claudetracing/endpoint.local.json` | Token only in the local file; Codex hooks go to the user-level `$CODEX_HOME/hooks.json` |
 
 ## Releasing
 

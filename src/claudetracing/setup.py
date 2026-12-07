@@ -1043,7 +1043,12 @@ def _setup_endpoint(
     yes: bool,
 ) -> int:
     """Point the selected agents at the AWOW v2 endpoint (alongside any MLflow configuration)."""
-    from claudetracing.awow.endpoint import TOKEN_ENV, agents_for, configure_endpoint
+    from claudetracing.awow.endpoint import (
+        TOKEN_ENV,
+        agents_for,
+        codex_hook_lines,
+        configure_endpoint,
+    )
 
     try:
         written = configure_endpoint(
@@ -1056,7 +1061,15 @@ def _setup_endpoint(
         print(f"{YELLOW}Error configuring the AWOW endpoint: {e}{RESET}")
         return 1
     for path in dict.fromkeys(written):
-        print(f"Configured AWOW endpoint: {path.relative_to(project_root)}")
+        shown = (
+            path.relative_to(project_root)
+            if path.is_relative_to(project_root)
+            else path
+        )
+        print(f"Configured AWOW endpoint: {shown}")
+    if "codex" in agents_for(agent):
+        for line in codex_hook_lines():
+            print(line)
     if update_gitignore(project_root, yes=yes):
         print("Updated .gitignore")
     if not endpoint_token and not os.environ.get(TOKEN_ENV):

@@ -15,9 +15,10 @@ import pytest
 from claudetracing.awow import atif
 from claudetracing.awow.journal import Journal
 from claudetracing.awow.readers import agy, claude, codex, opencode, pi
-from claudetracing.awow.registry import atif_export, readers
-from claudetracing.awow.shipper import Shipper
+from claudetracing.awow.registry import atif_export, claude_config_roots, readers
+from claudetracing.awow.shipper import Shipper, trace_id_for
 from claudetracing.awow.wire import DoorClient
+from claudetracing.codex import codex_state_db
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("CLAUDETRACING_REAL_STORES") != "1",
@@ -34,7 +35,11 @@ def _newest(paths) -> Path | None:
 def _sessions(monkeypatch) -> dict:
     monkeypatch.setenv("CODEX_HOME", str(HOME / ".codex"))
     found = {}
-    if path := _newest((HOME / ".claude" / "projects").glob("*/*.jsonl")):
+    if path := _newest(
+        p
+        for root in claude_config_roots()
+        for p in (root / "projects").glob("*/*.jsonl")
+    ):
         found["claude"] = claude.session_ref(path)
     if path := _newest((HOME / ".codex" / "sessions").glob("*/*/*/rollout-*.jsonl")):
         found["codex"] = codex.session_ref(path)
@@ -91,3 +96,57 @@ def test_newest_real_session_of_each_harness_ships_without_halting(
                 str(ref.path) if agent == "pi" else f"{ref.path}#{ref.native_key}",
             )
             assert atif.validate(doc) == []
+
+
+def _newest_parent(sql: str) -> str | None:
+    import sqlite3
+    from contextlib import closing
+
+    db = codex_state_db()
+    if db is None:
+        return None
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as con:
+        row = con.execute(sql).fetchone()
+    return row[0] if row else None
+
+
+def test_real_codex_tree_ships_spawned_children_and_reviewers(
+    awow_door, tmp_path, monkeypatch
+):
+    """The newest real thread with a spawned child, and the newest with a guardian reviewer, ship as
+    trees: each child registers under its parent with the parent's provenance."""
+    monkeypatch.setenv("CODEX_HOME", str(HOME / ".codex"))
+    shipper = Shipper(
+        DoorClient(awow_door.endpoint, ENROLLMENT_TOKEN),
+        Journal(tmp_path / "j.sqlite"),
+        readers(),
+    )
+    spawned = _newest_parent(
+        "SELECT e.parent_thread_id FROM thread_spawn_edges e JOIN threads t "
+        "ON t.id = e.parent_thread_id ORDER BY t.created_at_ms DESC LIMIT 1"
+    )
+    reviewer = _newest_parent(
+        'SELECT id FROM threads WHERE source = \'{"subagent":{"other":"guardian"}}\' '
+        "ORDER BY created_at_ms DESC LIMIT 1"
+    )
+    if spawned is None and reviewer is None:
+        pytest.skip("no Codex thread index with subagents on this machine")
+    roots = []
+    if spawned:
+        roots.append(spawned)
+    if reviewer:
+        review_ref = codex.session_ref(codex.find_rollout(reviewer))
+        assert review_ref.parent is not None and review_ref.subagent_role == "guardian"
+        roots.append(review_ref.parent.native_key)
+    for root in roots:
+        path = codex.find_rollout(root)
+        assert path is not None, root
+        reports = shipper.ship(codex.session_ref(path))
+        assert not any(r.halted for r in reports)
+        children = [r.native_key for r in reports if r.native_key != root]
+        assert children, f"{root} shipped without its children"
+        for key in children:
+            registered = awow_door.sessions[trace_id_for("codex", key)]
+            assert registered["parent_id"] and registered["root_id"]
+    if reviewer:
+        assert trace_id_for("codex", reviewer) in awow_door.sessions

@@ -6,8 +6,13 @@ use ``AWOW_TRACES_ENDPOINT`` / ``AWOW_TRACES_TOKEN`` instead. The MLflow setting
 config are untouched, so a project can ship to MLflow, Unity Catalog and AWOW at once.
 
 Hooks: Claude Code ``Stop``/``SubagentStop`` (detached) and ``SessionEnd`` (in line, so a headless
-``claude -p`` lands its tail before the machine goes away); Codex's ``notify``; a Copilot hooks file;
-an Antigravity ``hooks.json`` entry. OpenCode, Pi and Gemini CLI ship through ``traces ship`` sweeps.
+``claude -p`` lands its tail before the machine goes away); Codex lifecycle hooks in
+``$CODEX_HOME/hooks.json`` (``SessionStart``, ``Stop``, ``SubagentStop``, ``SessionEnd``, all detached:
+Codex gives ``SessionEnd`` at most 3 seconds) beside its legacy ``notify``; a Copilot hooks file; an
+Antigravity ``hooks.json`` entry. OpenCode, Pi and Gemini CLI ship through ``traces ship`` sweeps.
+
+Codex runs a user-level hook only after the user approves it in ``/hooks``; ``codex_hook_report``
+says which of ours are approved. Until then only ``notify`` (where Codex loads it) ships turns.
 """
 
 from dataclasses import dataclass
@@ -22,8 +27,15 @@ from claudetracing.agy import agy_hooks_path
 from claudetracing.awow.registry import HOOKED_AGENTS, SWEPT_AGENTS
 from claudetracing.codex import (
     CONFIG_TOML_FILENAME,
+    CodexHookState,
+    SESSION_END_MAX_TIMEOUT_SEC,
     _write_notify_to_toml,
     codex_home,
+    codex_hook_states,
+    codex_hooks_enabled,
+    codex_hooks_path,
+    install_codex_hooks,
+    python_command,
     resolve_codex_dir,
 )
 from claudetracing.copilot import copilot_config_path
@@ -36,6 +48,10 @@ TOKEN_ENV = "AWOW_TRACES_TOKEN"
 HOOK_NAME = "awow-traces"
 HOOK_MARKER = "ship-hook"
 CODEX_NOTIFY = ["traces", "codex-notify"]
+# Our Codex hook runs this module; the marker also tells ours apart from a hand-made wrapper that calls
+# `traces ship-hook codex` with its own environment, which is left alone.
+CODEX_HOOK_MARKER = "-m claudetracing.cli ship-hook codex"
+CODEX_HOOK_EVENTS = ("SessionStart", "Stop", "SubagentStop", "SessionEnd")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 ALL_AGENTS = HOOKED_AGENTS + SWEPT_AGENTS
 
@@ -104,7 +120,7 @@ def _owned(hook: Any) -> bool:
     return isinstance(hook, dict) and HOOK_MARKER in str(hook.get("command") or "")
 
 
-def _install_claude(root: Path) -> Path:
+def _install_claude(root: Path) -> list[Path]:
     path = root / ".claude" / "settings.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -132,7 +148,7 @@ def _install_claude(root: Path) -> Path:
         )
         hooks[event] = blocks
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    return [path]
 
 
 def _remove_claude(root: Path) -> bool:
@@ -166,9 +182,63 @@ def _remove_claude(root: Path) -> bool:
     return changed
 
 
-def _install_codex(root: Path) -> Path:
-    """``notify`` runs ``traces codex-notify``, which ships to AWOW and still hands the turn to
-    ``mlflow-codex`` when MLflow is configured. ``$CODEX_HOME`` gets the interpreter-pinned shim."""
+def owns_codex_hook(command: str) -> bool:
+    return CODEX_HOOK_MARKER in command
+
+
+def codex_hook_handlers() -> dict[str, dict[str, Any]]:
+    """One detached ``ship-hook codex`` handler per lifecycle event. Only ``SessionEnd`` names a
+    timeout: Codex caps it at 3 seconds (and defaults to 1), enough to start the background ship. The
+    others keep Codex's default."""
+    command = python_command(
+        "-m", "claudetracing.cli", "ship-hook", "codex", "--detach"
+    )
+    handlers: dict[str, dict[str, Any]] = {}
+    for event in CODEX_HOOK_EVENTS:
+        handler: dict[str, Any] = {"type": "command", "command": command}
+        if event == "SessionEnd":
+            handler["timeout"] = SESSION_END_MAX_TIMEOUT_SEC
+        handlers[event] = handler
+    return handlers
+
+
+def codex_hook_report() -> tuple[bool, list[CodexHookState]]:
+    """``(hooks feature on, state of each installed claudetracing Codex hook)``."""
+    return codex_hooks_enabled(), codex_hook_states(owns_codex_hook)
+
+
+def codex_hook_lines() -> list[str]:
+    """What Codex will run of the claudetracing hooks in ``$CODEX_HOME/hooks.json``."""
+    feature_on, states = codex_hook_report()
+    path = codex_hooks_path()
+    if not states:
+        return [
+            f"Codex hooks: not installed in {path} (rerun `traces init --endpoint ...`)"
+        ]
+    lines = [f"Codex hooks ({path}):"]
+    if not feature_on:
+        lines.append("  [features] hooks = false in config.toml: Codex runs no hooks")
+    for state in states:
+        mark = state.trust if state.enabled else f"{state.trust}, disabled"
+        lines.append(f"  {state.event}: {mark}")
+    missing = [e for e in CODEX_HOOK_EVENTS if e not in {s.event for s in states}]
+    if missing:
+        lines.append(f"  missing: {', '.join(missing)}")
+    if any(s.trust != "trusted" for s in states):
+        lines.append(
+            "  Codex runs an untrusted or modified hook only after you approve it: open `/hooks` in "
+            "Codex and trust the claudetracing entries. Until then only the legacy `notify` "
+            "(`traces codex-notify`, where Codex loads it) ships finished turns."
+        )
+    return lines
+
+
+def _install_codex(root: Path) -> list[Path]:
+    """Codex lifecycle hooks in ``$CODEX_HOME/hooks.json`` run ``ship-hook codex`` with the hook's JSON
+    on stdin. ``notify`` keeps running ``traces codex-notify``, which hands each turn to ``mlflow-codex``
+    when MLflow is configured and ships to AWOW too, so turns ship before the hooks are approved (both
+    triggers ship the same streams under one lock; the second finds nothing new). ``$CODEX_HOME`` gets
+    the interpreter-pinned notify shim."""
     codex_dir = resolve_codex_dir(root)
     codex_dir.mkdir(parents=True, exist_ok=True)
     project_cfg = codex_dir / CONFIG_TOML_FILENAME
@@ -179,14 +249,15 @@ def _install_codex(root: Path) -> Path:
         if home_cfg.resolve() != project_cfg.resolve():
             shim = [sys.executable, "-m", "claudetracing.codex", "notify-hook"]
             _write_notify_to_toml(home_cfg, strict_custom=False, notify_cmd=shim)
-    return project_cfg
+    hooks_path, _ = install_codex_hooks(codex_hook_handlers(), owns_codex_hook)
+    return [project_cfg, hooks_path]
 
 
 def _copilot_path(root: Path) -> Path:
     return copilot_config_path(root).with_name(f"{HOOK_NAME}.json")
 
 
-def _install_copilot(root: Path) -> Path:
+def _install_copilot(root: Path) -> list[Path]:
     path = _copilot_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     doc = {
@@ -200,10 +271,10 @@ def _install_copilot(root: Path) -> Path:
         }
     }
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    return path
+    return [path]
 
 
-def _install_agy(root: Path) -> Path:
+def _install_agy(root: Path) -> list[Path]:
     path = agy_hooks_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     doc = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -215,7 +286,7 @@ def _install_agy(root: Path) -> Path:
         "Stop": [{"type": "command", "command": command}],
     }
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    return path
+    return [path]
 
 
 def _remove_agy(root: Path) -> bool:
@@ -261,12 +332,14 @@ def configure_endpoint(
     }
     for agent in agents:
         if agent in installers:
-            written.append(installers[agent](root))
+            written.extend(installers[agent](root))
     return written
 
 
 def disable_endpoint(root: Path) -> bool:
-    """Remove the endpoint config and every ship hook. Codex's notify is cleaned by ``disable_codex``."""
+    """Remove the endpoint config and every project ship hook. Codex's project ``notify`` is cleaned by
+    ``disable_codex``; the user-level Codex hooks stay, as the ``$CODEX_HOME`` notify shim does: they
+    serve every project and do nothing where no endpoint is configured."""
     changed = _remove_claude(root) | _remove_agy(root)
     for path in (config_path(root), local_path(root), _copilot_path(root)):
         if path.exists():

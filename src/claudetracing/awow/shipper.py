@@ -22,6 +22,7 @@ import uuid
 
 import zstandard
 
+from claudetracing.awow import provenance
 from claudetracing.awow.journal import Journal, PendingOp, StreamRow
 from claudetracing.awow.model import (
     PAYLOAD_CLASS,
@@ -108,17 +109,24 @@ class Shipper:
 
     # ---- public --------------------------------------------------------------------------------
     def ship(
-        self, session: SessionRef, *, seal: bool = False, verify: bool = False
+        self,
+        session: SessionRef,
+        *,
+        seal: bool = False,
+        verify: bool = False,
+        seen: set[tuple[str, str]] | None = None,
     ) -> list[StreamReport]:
         """Ship one session and, after it, every child session its records announce.
 
         Without ``verify`` an unchanged file is skipped without a round trip (hooks re-check every
         subagent each turn). ``verify`` registers every stream, so a door that lost an acknowledged
         tail in a failover gets it re-shipped even for a session that has ended (sweeps do this).
+        ``seen`` is shared across calls that ship several sessions of one tree (a parent, then the
+        child a ``SubagentStop`` names), so no stream is shipped twice in one run.
         """
         reports: list[StreamReport] = []
         queue = [session]
-        seen: set[tuple[str, str]] = set()
+        seen = set() if seen is None else seen
         while queue:
             current = queue.pop(0)
             key = (current.harness, current.native_key)
@@ -319,7 +327,7 @@ class Shipper:
         seal: bool,
     ) -> None:
         reader = self.readers[session.harness]
-        meta = reader.meta(session)
+        meta = provenance.complete(reader.meta(session))
         reg = self._register(row, session, meta)
         token = reg.append_token
         if self.journal.pending(self.endpoint, row.trace_id):

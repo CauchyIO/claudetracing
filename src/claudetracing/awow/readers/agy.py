@@ -32,6 +32,23 @@ def brain_root() -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
 
+def history_path() -> Path:
+    """Antigravity's prompt history: one ``{display, timestamp, workspace, conversationId}`` per prompt."""
+    return brain_root().parent / "history.jsonl"
+
+
+def workspace_of(conversation: str) -> str | None:
+    """The workspace a conversation ran in, from its first prompt in ``history.jsonl`` (the transcript
+    itself records no working directory)."""
+    history = history_path()
+    if not history.exists():
+        return None
+    for entry, _ in jsonl.records(history, {}):
+        if entry.get("conversationId") == conversation and entry.get("workspace"):
+            return str(entry["workspace"])
+    return None
+
+
 def transcript_for(path: Path) -> Path:
     """The complete log for a hook's ``transcriptPath`` (which may name the truncated one)."""
     full = path.with_name("transcript_full.jsonl")
@@ -52,7 +69,12 @@ class AgyReader:
 
     def meta(self, session: SessionRef) -> dict[str, Any]:
         first = jsonl.first_record(session.path) or {}
-        return {"started_at": first.get("created_at")}
+        return {
+            "started_at": first.get("created_at"),
+            # A subagent conversation has no prompt of its own in the history: it ran in its parent's.
+            "cwd": workspace_of(session.native_key)
+            or (workspace_of(session.parent.native_key) if session.parent else None),
+        }
 
     def children(self, session: SessionRef) -> list[SessionRef]:
         return []

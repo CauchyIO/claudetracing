@@ -1,7 +1,8 @@
 """Session fixtures in each harness's on-disk shape.
 
 Record shapes (keys, nesting, id pairing, spill markers, subagent linkage) follow sessions captured on
-a developer machine on 2026-12-06 (Claude Code, Codex cli 0.169, Antigravity, OpenCode, Pi). The text is
+a developer machine on 2026-12-06 (Claude Code, Codex cli 0.169, Antigravity, OpenCode, Pi) and Codex
+cli 0.174.0 rollouts and thread index read on 2026-12-07. The text is
 synthetic: real transcripts are private and this repository is published. Copilot CLI and Gemini CLI
 had no local sessions; their fixtures follow claudetracing's Copilot converter and Harbor's Gemini CLI
 converter instead.
@@ -221,6 +222,74 @@ def codex_line(
         "payload": payload,
         **extra,
     }
+
+
+# Codex's thread index (``state_5.sqlite``): the two tables claudetracing reads, with the DDL of a
+# cli 0.174.0 database (migration 64) copied verbatim.
+CODEX_STATE_SCHEMA = """
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    rollout_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    model_provider TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    title TEXT NOT NULL,
+    sandbox_policy TEXT NOT NULL,
+    approval_mode TEXT NOT NULL,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    has_user_event INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    archived_at INTEGER,
+    git_sha TEXT,
+    git_branch TEXT,
+    git_origin_url TEXT
+, cli_version TEXT NOT NULL DEFAULT '', first_user_message TEXT NOT NULL DEFAULT '', agent_nickname TEXT, agent_role TEXT, memory_mode TEXT NOT NULL DEFAULT 'enabled', model TEXT, reasoning_effort TEXT, agent_path TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, thread_source TEXT, preview TEXT NOT NULL DEFAULT '', recency_at INTEGER NOT NULL DEFAULT 0, recency_at_ms INTEGER NOT NULL DEFAULT 0, history_mode TEXT NOT NULL DEFAULT 'legacy', name TEXT, is_pinned INTEGER NOT NULL DEFAULT 0, thread_section_id TEXT
+    REFERENCES thread_sections(id) ON DELETE SET NULL, section_position INTEGER, section_entered_at_ms INTEGER, project_id TEXT
+    REFERENCES projects(id) ON DELETE SET NULL, originator TEXT, daybreak_enabled BOOLEAN, creator_user_id TEXT, creator_account_id TEXT, attached_thread_parent_id TEXT);
+CREATE TABLE thread_spawn_edges (
+    parent_thread_id TEXT NOT NULL,
+    child_thread_id TEXT NOT NULL PRIMARY KEY,
+    status TEXT NOT NULL
+);
+"""
+
+
+def codex_state_db(
+    home: Path,
+    threads: list[tuple[str, Path, str, str, int]],
+    edges: list[tuple[str, str]] = (),  # type: ignore[assignment]
+) -> Path:
+    """``$CODEX_HOME/state_5.sqlite`` with ``(id, rollout_path, source, cwd, created_at_ms)`` threads
+    and ``(parent, child)`` spawn edges. ``source`` is the column's compact JSON / lowercase text."""
+    path = home / "state_5.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(CODEX_STATE_SCHEMA)
+    for thread_id, rollout, source, cwd, created_ms in threads:
+        con.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, "
+            "title, sandbox_policy, approval_mode, created_at_ms, updated_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, 'openai', ?, '', 'read-only', 'never', ?, ?)",
+            (
+                thread_id,
+                str(rollout),
+                created_ms // 1000,
+                created_ms // 1000,
+                source,
+                cwd,
+                created_ms,
+                created_ms,
+            ),
+        )
+    for parent, child in edges:
+        con.execute(
+            "INSERT INTO thread_spawn_edges VALUES (?, ?, 'open')", (parent, child)
+        )
+    con.commit()
+    con.close()
+    return path
 
 
 # ---- OpenCode --------------------------------------------------------------------------------------

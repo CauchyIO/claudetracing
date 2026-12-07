@@ -10,6 +10,8 @@ What each claudetracing release changed, newest first. The pull request that bum
 - Spilled tool output is shipped in full, read only from each harness's own spill folder: Claude Code `tool-results/`, Antigravity `steps/<n>/output.txt`, OpenCode `tool-output/`, Pi's bash logs. Subagents are linked to the call that spawned them: Claude Code `subagents/`, Codex `spawn_agent` threads, Antigravity `invoke_subagent`, OpenCode `task` sessions, and Copilot `parentToolCallId`.
 - ATIF v1.8 adapters for OpenCode, Pi and Gemini CLI follow Harbor's mapping. `traces atif` prints a validated trajectory. Pi keeps every branch of its session tree.
 - `traces codex|copilot|agy init` now share one option set with `traces init`.
+- Codex (checked against cli 0.174.0): `--endpoint` adds `SessionStart`, `Stop`, `SubagentStop` and `SessionEnd` hooks to `$CODEX_HOME/hooks.json`. They run beside the legacy `notify`, and `ship-hook codex` reads their stdin payloads. `traces status` reports whether Codex trusts each hook; you approve them in `/hooks`. A child keeps shipping after its parent's spawn record has shipped, and guardian reviewer threads ship under the thread they reviewed.
+- Every session registers `cwd`, `repo_url`, `git_branch` and `git_sha`. Values the harness did not record are read from git as it stood when the session started. Antigravity's working directory comes from its prompt history, and sweeps read every Claude Code account root (`$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.claude-<account>`, `~/.claude-accounts/<account>`).
 - Adds `zstandard` as a direct dependency.
 
 ## v0.7.0

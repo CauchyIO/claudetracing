@@ -12,10 +12,11 @@ from claudetracing.awow.endpoint import EndpointConfig, load_endpoint_config
 from claudetracing.awow.journal import Journal, default_state_dir
 from claudetracing.awow.model import SessionRef
 from claudetracing.awow.registry import (
+    USER_SCOPED_HOOKS,
     discover,
     hook_project_root,
     readers,
-    session_from_hook,
+    sessions_from_hook,
 )
 from claudetracing.awow.shipper import Shipper, StreamReport
 from claudetracing.awow.wire import DoorClient
@@ -58,10 +59,11 @@ def ship_sessions(
     verify: bool = False,
 ) -> list[StreamReport]:
     shipper = shipper_for(cfg)
+    seen: set[tuple[str, str]] = set()
     try:
         reports: list[StreamReport] = []
         for session in sessions:
-            reports.extend(shipper.ship(session, seal=seal, verify=verify))
+            reports.extend(shipper.ship(session, seal=seal, verify=verify, seen=seen))
         return reports
     finally:
         shipper.journal.close()
@@ -134,23 +136,35 @@ def spawn_detached(args: list[str], root: Path) -> subprocess.Popen:
 def run_ship_hook(
     agent: str, payload: dict[str, Any], *, detach: bool
 ) -> list[StreamReport]:
-    """Ship the session a harness hook reports on (and its subagents). ``SessionEnd`` seals it."""
+    """Ship the sessions a harness hook reports on (and their subagents). ``SessionEnd`` seals them.
+
+    A user-level hook (Codex's ``$CODEX_HOME/hooks.json``) fires in every project, so a project with no
+    endpoint is simply not shipped. A project-level hook only exists where ``traces init --endpoint``
+    put it, so there a missing endpoint or token is an error.
+    """
     root = hook_project_root(agent, payload)
+    if agent in USER_SCOPED_HOOKS and load_endpoint_config(root) is None:
+        _logger.debug(
+            "%s hook in %s: no AWOW endpoint here, nothing to ship", agent, root
+        )
+        return []
     cfg = require_config(root)
     if agent not in cfg.agents:
         return []
-    session = session_from_hook(agent, payload)
-    if session is None:
+    sessions = sessions_from_hook(agent, payload)
+    if not sessions:
         _logger.warning(
             "%s hook named no readable transcript: %s", agent, sorted(payload)
         )
         return []
     seal = payload.get("hook_event_name") == "SessionEnd"
     if detach:
-        args = ["--agent", agent, "--path", str(session.path), "--project", str(root)]
+        args = ["--agent", agent, "--project", str(root)]
+        for session in sessions:
+            args += ["--path", str(session.path)]
         spawn_detached(args + (["--seal"] if seal else []), root)
         return []
-    return ship_sessions(cfg, [session], seal=seal)
+    return ship_sessions(cfg, sessions, seal=seal)
 
 
 def parse_hook_input(raw: str) -> dict[str, Any]:

@@ -345,10 +345,10 @@ def ship(
         "-a",
         help="Agent(s) to sweep: claude, codex, copilot, agy, opencode, pi, gemini (default: the project's endpoint agents).",
     ),
-    path: str | None = typer.Option(
-        None,
+    path: list[str] = typer.Option(
+        [],
         "--path",
-        help="Ship one session file (with exactly one --agent); OpenCode sessions are <opencode.db>#<ses_id>.",
+        help="Ship these session files, in order (with exactly one --agent); OpenCode sessions are <opencode.db>#<ses_id>.",
     ),
     project: Path | None = typer.Option(
         None,
@@ -386,7 +386,7 @@ def ship(
         if len(agent) != 1:
             raise typer.BadParameter("--path needs exactly one --agent")
         reports = ship_sessions(
-            cfg, [session_from_path(agent[0], Path(path))], seal=seal
+            cfg, [session_from_path(agent[0], Path(p)) for p in path], seal=seal
         )
     else:
         reports = sweep(cfg, root, tuple(agent) or cfg.agents)
@@ -557,6 +557,11 @@ def status():
     typer.echo(
         f"  Token: {'from ' + endpoint.token_source if endpoint.token_source else 'MISSING (set AWOW_TRACES_TOKEN)'}"
     )
+    if "codex" in endpoint.agents:
+        from claudetracing.awow.endpoint import codex_hook_lines
+
+        for line in codex_hook_lines():
+            typer.echo(f"  {line}")
     journal = Journal()
     try:
         counts = journal.counts(endpoint.endpoint)

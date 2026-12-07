@@ -1,11 +1,34 @@
-"""Codex CLI tracing configuration following @mlflow/codex conventions."""
+"""Codex CLI tracing configuration following @mlflow/codex conventions, plus the ``$CODEX_HOME``
+contracts the AWOW shipper relies on: lifecycle hooks in ``hooks.json`` and the thread index in
+``state_<n>.sqlite``.
 
+Upstream contracts (openai/codex ``rust-v0.174.0``):
+
+- ``$CODEX_HOME/hooks.json`` holds ``{"hooks": {<Event>: [{"matcher"?, "hooks": [handler, ...]}]}}``.
+  A user-layer hook runs only once it is trusted: ``[hooks.state."<hooks.json>:<event>:<group>:<handler>"]``
+  in ``config.toml`` carries a ``trusted_hash`` equal to the hook's current hash. Codex writes it when the
+  user approves the hook in ``/hooks``; claudetracing reports the state and never writes it.
+- The hash is ``sha256`` over the key-sorted, compact JSON of ``{"event_name": <snake_case event>,
+  "matcher"?, "hooks": [<normalized handler>]}``; a command handler is normalized to its ``command``,
+  ``timeout`` (600 by default; ``SessionEnd`` 1, capped at 3), ``async`` and any ``statusMessage`` /
+  ``onFailure`` / ``additionalContextLimit``.
+- The thread index is ``state_5.sqlite`` under ``sqlite_home`` (config) / ``$CODEX_SQLITE_HOME`` /
+  ``$CODEX_HOME``: table ``threads`` (``id``, ``rollout_path``, ``source``, ``cwd``, ``created_at_ms``)
+  and ``thread_spawn_edges`` (``parent_thread_id``, ``child_thread_id``).
+"""
+
+from dataclasses import dataclass
+from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
+from typing import Any
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 import tomlkit
@@ -13,6 +36,32 @@ import tomlkit
 MLFLOW_CODEX_NOTIFY = ["mlflow-codex", "notify-hook"]
 TRACING_CONFIG_FILENAME = "mlflow-tracing.json"
 CONFIG_TOML_FILENAME = "config.toml"
+HOOKS_JSON_FILENAME = "hooks.json"
+SQLITE_HOME_ENV = "CODEX_SQLITE_HOME"
+STATE_DB_PATTERN = re.compile(r"state_(\d+)\.sqlite")
+
+# Upstream `hook_event_key_label`: the snake_case event name used in trust keys and hashes.
+HOOK_EVENT_KEYS = {
+    "PreToolUse": "pre_tool_use",
+    "PermissionRequest": "permission_request",
+    "PostToolUse": "post_tool_use",
+    "PreCompact": "pre_compact",
+    "PostCompact": "post_compact",
+    "SessionStart": "session_start",
+    "SessionEnd": "session_end",
+    "UserPromptSubmit": "user_prompt_submit",
+    "SubagentStart": "subagent_start",
+    "SubagentStop": "subagent_stop",
+    "Stop": "stop",
+}
+# Upstream `normalize_command_hook`: SessionEnd defaults to 1 s and is capped at 3 s, everything else
+# defaults to 10 minutes.
+HOOK_DEFAULT_TIMEOUT_SEC = 600
+SESSION_END_DEFAULT_TIMEOUT_SEC = 1
+SESSION_END_MAX_TIMEOUT_SEC = 3
+_DEFAULT_ADDITIONAL_CONTEXT_LIMIT = 2500
+# Upstream `matcher_pattern_for_event`: these events ignore a group's matcher.
+_MATCHERLESS_EVENTS = frozenset({"UserPromptSubmit", "Stop"})
 
 
 class CodexTracingConfig(BaseModel):
@@ -62,6 +111,206 @@ class CodexStatus(BaseModel):
 def codex_home() -> Path:
     """Resolve the user-level Codex home directory ($CODEX_HOME or ~/.codex)."""
     return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).resolve()
+
+
+def _user_config() -> dict[str, Any]:
+    """``$CODEX_HOME/config.toml`` as plain data ({} when absent)."""
+    path = codex_home() / CONFIG_TOML_FILENAME
+    if not path.exists():
+        return {}
+    return _parsed_config(path, path.stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=8)
+def _parsed_config(path: Path, mtime_ns: int) -> dict[str, Any]:
+    """One parse per file version: a ship run asks for the thread index once per stream in a tree."""
+    return tomlkit.parse(path.read_text(encoding="utf-8")).unwrap()
+
+
+def codex_sqlite_home() -> Path:
+    """Where Codex keeps its SQLite state: ``sqlite_home`` in config, else ``$CODEX_SQLITE_HOME``,
+    else ``$CODEX_HOME`` (upstream ``Config::sqlite_home``)."""
+    configured = _user_config().get("sqlite_home")
+    raw = str(configured) if configured else os.environ.get(SQLITE_HOME_ENV, "").strip()
+    return Path(raw).expanduser().resolve() if raw else codex_home()
+
+
+def codex_state_db() -> Path | None:
+    """The newest ``state_<n>.sqlite`` thread index, or None when this Codex keeps none."""
+    home = codex_sqlite_home()
+    found = [
+        (int(m.group(1)), p)
+        for p in (home.glob("state_*.sqlite") if home.is_dir() else [])
+        if (m := STATE_DB_PATTERN.fullmatch(p.name))
+    ]
+    return max(found)[1] if found else None
+
+
+# ---- Lifecycle hooks: $CODEX_HOME/hooks.json ------------------------------------------------------
+def codex_hooks_path() -> Path:
+    return codex_home() / HOOKS_JSON_FILENAME
+
+
+def normalized_command_handler(event: str, handler: dict[str, Any]) -> dict[str, Any]:
+    """A command handler as upstream discovery normalizes it before hashing."""
+    timeout = handler.get("timeout")
+    if event == "SessionEnd":
+        timeout = min(
+            max(int(timeout or SESSION_END_DEFAULT_TIMEOUT_SEC), 1),
+            SESSION_END_MAX_TIMEOUT_SEC,
+        )
+    else:
+        timeout = max(int(timeout or HOOK_DEFAULT_TIMEOUT_SEC), 1)
+    command = handler["command"]
+    if sys.platform == "win32":
+        command = (
+            handler.get("commandWindows") or handler.get("command_windows") or command
+        )
+    normalized: dict[str, Any] = {
+        "type": "command",
+        "command": command,
+        "timeout": timeout,
+        "async": bool(handler.get("async", False)),
+    }
+    if handler.get("statusMessage") is not None:
+        normalized["statusMessage"] = handler["statusMessage"]
+    if handler.get("onFailure") is not None:
+        normalized["onFailure"] = handler["onFailure"]
+    limit = handler.get("additionalContextLimit")
+    if limit is not None and limit != _DEFAULT_ADDITIONAL_CONTEXT_LIMIT:
+        normalized["additionalContextLimit"] = limit
+    return normalized
+
+
+def hook_trust_hash(
+    event: str, handler: dict[str, Any], matcher: str | None = None
+) -> str:
+    """The hash Codex compares against ``trusted_hash`` (upstream ``hook_hash`` +
+    ``version_for_toml``)."""
+    identity: dict[str, Any] = {
+        "event_name": HOOK_EVENT_KEYS[event],
+        "hooks": [normalized_command_handler(event, handler)],
+    }
+    if matcher is not None and event not in _MATCHERLESS_EVENTS:
+        identity["matcher"] = matcher
+    encoded = json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def hook_key(path: Path, event: str, group: int, handler: int) -> str:
+    return f"{path}:{HOOK_EVENT_KEYS[event]}:{group}:{handler}"
+
+
+@dataclass(frozen=True)
+class CodexHookState:
+    """One installed handler and whether Codex will run it."""
+
+    event: str
+    key: str
+    command: str
+    current_hash: str
+    trust: str  # trusted | untrusted | modified (upstream HookTrustStatus)
+    enabled: bool
+
+
+def _read_hooks_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return doc
+
+
+def codex_hooks_enabled() -> bool:
+    """``[features] hooks`` (stable and on by default since the hooks feature shipped)."""
+    features = _user_config().get("features") or {}
+    return features.get("hooks", True) is not False
+
+
+def codex_hook_states(owned: Any) -> list[CodexHookState]:
+    """Trust state of every handler in ``$CODEX_HOME/hooks.json`` that ``owned(command)`` claims."""
+    path = codex_hooks_path()
+    doc = _read_hooks_json(path)
+    states = (_user_config().get("hooks") or {}).get("state") or {}
+    found = []
+    for event, groups in (doc.get("hooks") or {}).items():
+        if event not in HOOK_EVENT_KEYS or not isinstance(groups, list):
+            continue
+        for g, group in enumerate(groups):
+            handlers = group.get("hooks") if isinstance(group, dict) else None
+            for h, handler in enumerate(handlers or []):
+                if not (
+                    isinstance(handler, dict)
+                    and handler.get("type") == "command"
+                    and owned(str(handler.get("command") or ""))
+                ):
+                    continue
+                key = hook_key(path, event, g, h)
+                current = hook_trust_hash(event, handler, group.get("matcher"))
+                state = states.get(key) or {}
+                trusted = state.get("trusted_hash")
+                trust = (
+                    "untrusted"
+                    if not trusted
+                    else "trusted"
+                    if trusted == current
+                    else "modified"
+                )
+                found.append(
+                    CodexHookState(
+                        event,
+                        key,
+                        str(handler["command"]),
+                        current,
+                        trust,
+                        state.get("enabled") is not False,
+                    )
+                )
+    return found
+
+
+def install_codex_hooks(
+    handlers: dict[str, dict[str, Any]], owned: Any
+) -> tuple[Path, bool]:
+    """Put one handler per event into ``$CODEX_HOME/hooks.json``; returns ``(path, changed)``.
+
+    A handler ``owned(command)`` claims is replaced where it stands, and a missing one is appended as a
+    new group, so no other hook's ``<event>:<group>:<handler>`` key moves and no approval is lost.
+    """
+    path = codex_hooks_path()
+    doc = _read_hooks_json(path)
+    before = json.dumps(doc, sort_keys=True)
+    events = doc.setdefault("hooks", {})
+    for event, handler in handlers.items():
+        groups = events.setdefault(event, [])
+        placed = False
+        for group in groups:
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            for i, existing in enumerate(inner or []):
+                if isinstance(existing, dict) and owned(
+                    str(existing.get("command") or "")
+                ):
+                    if placed:
+                        raise ValueError(
+                            f"{path} has more than one claudetracing {event} hook; keep one"
+                        )
+                    inner[i] = handler  # type: ignore[index]
+                    placed = True
+        if not placed:
+            groups.append({"hooks": [handler]})
+    changed = json.dumps(doc, sort_keys=True) != before
+    if changed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return path, changed
+
+
+def python_command(*args: str) -> str:
+    """A hook command that runs this interpreter, so Codex needs no ``traces`` on its PATH."""
+    return " ".join(shlex.quote(a) for a in (sys.executable, *args))
 
 
 def resolve_codex_dir(

@@ -74,11 +74,16 @@ class ClaudeReader:
     harness = HARNESS
 
     def meta(self, session: SessionRef) -> dict[str, Any]:
+        """Version, ``gitBranch``, ``cwd`` and start time from the first entry that records them; the
+        commit and the remote are not in the transcript and come from ``provenance.complete``."""
         for record, _ in jsonl.records(session.path, {}):
             if record.get("cwd") or record.get("version"):
                 return {
                     "harness_version": record.get("version"),
-                    "git_branch": record.get("gitBranch"),
+                    # Claude Code writes "" outside a git checkout and "HEAD" when detached.
+                    "git_branch": record.get("gitBranch")
+                    if record.get("gitBranch") not in ("", "HEAD")
+                    else None,
                     "cwd": record.get("cwd"),
                     "started_at": record.get("timestamp"),
                 }

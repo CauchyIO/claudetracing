@@ -26,6 +26,9 @@ from claudetracing.awow.readers.gemini import GeminiReader
 from claudetracing.awow.readers.opencode import OpenCodeReader
 from claudetracing.awow.readers.pi import PiReader
 
+# The committed per-project endpoint config (``claudetracing.awow.endpoint.config_path``).
+ENDPOINT_CONFIG = Path(".claudetracing") / "endpoint.json"
+
 # CLI agent name -> harness name stored on the trace
 AGENT_HARNESS = {
     "claude": claude.HARNESS,
@@ -36,6 +39,9 @@ AGENT_HARNESS = {
     "pi": pi.HARNESS,
     "gemini": gemini.HARNESS,
 }
+# Agents whose ship hook is installed for the user, not the project: it fires in projects that never
+# configured an endpoint.
+USER_SCOPED_HOOKS = ("codex",)
 HOOKED_AGENTS = (
     "claude",
     "codex",
@@ -85,33 +91,95 @@ def session_from_path(agent: str, path: Path) -> SessionRef:
     raise ValueError(f"unknown agent {agent!r}")
 
 
-def session_from_hook(agent: str, payload: dict[str, Any]) -> SessionRef | None:
-    """The session a harness hook is reporting on (None when the payload names no transcript)."""
+def _existing(path: Any) -> Path | None:
+    return Path(str(path)) if path and Path(str(path)).exists() else None
+
+
+def _codex_from_hook(payload: dict[str, Any]) -> list[SessionRef]:
+    """Codex names its rollouts two ways.
+
+    ``hooks.json`` handlers get a JSON object on stdin (``rust-v0.174.0`` command input schemas):
+    ``SessionStart`` / ``Stop`` / ``SessionEnd`` carry the thread's own ``transcript_path``;
+    ``SubagentStop`` carries the parent's ``transcript_path`` (null for a hosted child) and the child's
+    ``agent_transcript_path``, so the parent ships first and the child after it. ``transcript_path`` is
+    null when the thread is not stored locally; ``session_id`` is the root thread, which for a root is the
+    thread itself. The legacy ``notify`` program gets ``{"type": "agent-turn-complete", "thread-id",
+    "turn-id", "cwd", "client", "input-messages", "last-assistant-message"}`` as its last argument.
+    """
+    sessions: list[SessionRef] = []
+    for key in ("transcript_path", "agent_transcript_path"):
+        path = _existing(payload.get(key))
+        if path is not None:
+            sessions.append(codex.session_ref(path))
+    if sessions:
+        return _with_codex_ancestors(sessions)
+    thread = (
+        payload.get("thread-id")
+        or payload.get("thread_id")
+        or (
+            payload.get("session_id")
+            if payload.get("hook_event_name") != "SubagentStop"
+            else payload.get("agent_id")
+        )
+    )
+    found = codex.find_rollout(str(thread)) if thread else None
+    return _with_codex_ancestors([codex.session_ref(found)]) if found else []
+
+
+def _with_codex_ancestors(sessions: list[SessionRef]) -> list[SessionRef]:
+    """``sessions`` preceded by every ancestor whose rollout is on this machine, root first. The door
+    registers a child only under a registered parent, and a nested child (or a hosted one, whose
+    ``transcript_path`` is null) can finish before any hook has shipped its parent."""
+    chain: list[SessionRef] = []
+    seen = {s.native_key for s in sessions}
+    link = sessions[0].parent
+    while link is not None and link.native_key not in seen:
+        path = codex.find_rollout(link.native_key)
+        if path is None:
+            break
+        parent = codex.session_ref(path)
+        chain.insert(0, parent)
+        seen.add(parent.native_key)
+        link = parent.parent
+    return chain + sessions
+
+
+def sessions_from_hook(agent: str, payload: dict[str, Any]) -> list[SessionRef]:
+    """The sessions a harness hook reports on, parents before children ([] when the payload names no
+    transcript on this machine)."""
     if agent == "claude":
-        path = payload.get("transcript_path")
-        return claude.session_ref(Path(path)) if path and Path(path).exists() else None
+        path = _existing(payload.get("transcript_path"))
+        return [claude.session_ref(path)] if path else []
     if agent == "copilot":
-        path = payload.get("transcript_path")
-        if not path or not Path(path).exists():
-            return None
-        return copilot.session_ref(Path(path))
+        path = _existing(payload.get("transcript_path"))
+        return [copilot.session_ref(path)] if path else []
     if agent == "agy":
-        path = payload.get("transcriptPath") or payload.get("transcript_path")
-        return agy.session_ref(Path(path)) if path and Path(path).exists() else None
+        path = _existing(
+            payload.get("transcriptPath") or payload.get("transcript_path")
+        )
+        return [agy.session_ref(path)] if path else []
     if agent == "codex":
-        thread = payload.get("thread-id") or payload.get("thread_id")
-        found = codex.find_rollout(str(thread)) if thread else None
-        return codex.session_ref(found) if found else None
+        return _codex_from_hook(payload)
     raise ValueError(f"agent {agent!r} has no hook")
 
 
-def hook_project_root(agent: str, payload: dict[str, Any]) -> Path:
+def hook_cwd(agent: str, payload: dict[str, Any]) -> Path:
     if agent == "agy":
         workspaces = payload.get("workspacePaths") or []
         if workspaces and isinstance(workspaces, list):
             return Path(str(workspaces[0])).resolve()
     cwd = payload.get("cwd")
     return Path(str(cwd)).resolve() if cwd else Path.cwd().resolve()
+
+
+def hook_project_root(agent: str, payload: dict[str, Any]) -> Path:
+    """The project a hook fires in: the nearest directory at or above the hook's ``cwd`` that holds a
+    ``.claudetracing/endpoint.json`` (a user-level Codex hook fires in every subdirectory), else ``cwd``."""
+    cwd = hook_cwd(agent, payload)
+    for candidate in (cwd, *cwd.parents):
+        if (candidate / ENDPOINT_CONFIG).is_file():
+            return candidate
+    return cwd
 
 
 def _within(cwd: Any, root: Path) -> bool:
@@ -121,9 +189,33 @@ def _within(cwd: Any, root: Path) -> bool:
     return path == root or root in path.parents
 
 
+def claude_config_roots() -> list[Path]:
+    """Every Claude Code config root on this machine: ``$CLAUDE_CONFIG_DIR`` first, then ``~/.claude``,
+    then the per-account roots ``~/.claude-<account>`` and ``~/.claude-accounts/<account>`` that
+    multi-account setups point ``CLAUDE_CONFIG_DIR`` at (a session lives in exactly one of them)."""
+    home = Path.home()
+    candidates = [
+        *(
+            [Path(os.environ["CLAUDE_CONFIG_DIR"])]
+            if os.environ.get("CLAUDE_CONFIG_DIR")
+            else []
+        ),
+        home / ".claude",
+        *sorted(p for p in home.glob(".claude-*") if p.is_dir()),
+        *sorted(p for p in (home / ".claude-accounts").glob("*") if p.is_dir()),
+    ]
+    seen: set[Path] = set()
+    roots = []
+    for root in candidates:
+        resolved = root.expanduser().resolve()
+        if resolved not in seen and (resolved / "projects").is_dir():
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
 def _claude_projects() -> list[Path]:
-    base = os.environ.get("CLAUDE_CONFIG_DIR")
-    return [Path(base) / "projects"] if base else [Path.home() / ".claude" / "projects"]
+    return [root / "projects" for root in claude_config_roots()]
 
 
 def discover(agent: str, project_root: Path) -> list[SessionRef]:
@@ -133,7 +225,7 @@ def discover(agent: str, project_root: Path) -> list[SessionRef]:
         encoded = re.sub(r"[^A-Za-z0-9]", "-", str(root))
         found = []
         for projects in _claude_projects():
-            for d in projects.glob(f"{encoded}*") if projects.exists() else []:
+            for d in projects.glob(f"{encoded}*"):
                 for f in sorted(d.glob("*.jsonl")):
                     first = next(
                         (r for r, _ in jsonl.records(f, {}) if r.get("cwd")), None
@@ -157,7 +249,7 @@ def discover(agent: str, project_root: Path) -> list[SessionRef]:
         return found
     if agent == "agy":
         found = []
-        history = agy.brain_root().parent / "history.jsonl"
+        history = agy.history_path()
         if history.exists():
             seen: set[str] = set()
             for entry, _ in jsonl.records(history, {}):
