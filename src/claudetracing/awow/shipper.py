@@ -191,6 +191,22 @@ class Shipper:
         self.journal.save_stream(row)
         return row
 
+    _SESSION_META_KEYS = frozenset(
+        {
+            "harness_version",
+            "repo_url",
+            "git_branch",
+            "git_sha",
+            "cwd",
+            "cwd_name",
+            "started_at",
+            "run_id",
+            "task_id",
+            "wave",
+            "attempt_id",
+        }
+    )
+
     def _register(
         self, row: StreamRow, session: SessionRef, meta: dict[str, Any]
     ) -> Registration:
@@ -204,7 +220,11 @@ class Shipper:
             "generation": row.generation,
             "source": "transcript",
             "subagent_role": session.subagent_role,
-            **{k: v for k, v in meta.items() if v is not None},
+            **{
+                k: v
+                for k, v in meta.items()
+                if k in self._SESSION_META_KEYS and v is not None
+            },
         }
         reg = self.client.register(payload)
         if reg.trace_id != row.trace_id or reg.generation != row.generation:

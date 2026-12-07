@@ -62,7 +62,9 @@ def session_ref(path: Path) -> SessionRef:
         thread_id,
         path,
         parent=ParentLink(HARNESS, parent) if parent else None,
-        subagent_role=meta.get("agent_role") or meta.get("thread_source"),
+        subagent_role=(meta.get("agent_role") or meta.get("thread_source"))
+        if parent
+        else None,
     )
 
 
