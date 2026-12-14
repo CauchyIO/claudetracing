@@ -418,3 +418,158 @@ def test_copilot_async_debounce_and_worker_lifecycle(tmp_path: Path, monkeypatch
 
     assert mock_process.call_count == 1
     assert not hook_file.exists()
+
+
+def _copilot_transcript(path: Path) -> Path:
+    events = [
+        {
+            "type": "user.message",
+            "timestamp": "2026-10-15T12:00:00Z",
+            "data": {"content": "Check git status"},
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": "2026-10-15T12:00:01Z",
+            "data": {
+                "content": "",
+                "toolRequests": [
+                    {
+                        "toolCallId": "tc-1",
+                        "name": "run_in_terminal",
+                        "arguments": {"command": "git status"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": "2026-10-15T12:00:02Z",
+            "data": {"toolCallId": "tc-1", "result": {"content": "clean"}},
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": "2026-10-15T12:00:03Z",
+            "data": {"content": "Clean."},
+        },
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    return path
+
+
+def _agy_transcript(path: Path) -> Path:
+    steps = [
+        {
+            "type": "USER_INPUT",
+            "created_at": "2026-10-15T12:10:00Z",
+            "content": "<USER_REQUEST>List files</USER_REQUEST>",
+        },
+        {
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-10-15T12:10:01Z",
+            "content": "",
+            "usage": {"input_tokens": 120, "output_tokens": 35},
+            "tool_calls": [
+                {
+                    "id": "agy-tc-1",
+                    "name": "run_command",
+                    "arguments": {"CommandLine": "ls"},
+                }
+            ],
+        },
+        {
+            "type": "GENERIC",
+            "created_at": "2026-10-15T12:10:02Z",
+            "content": "README.md",
+        },
+        {
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-10-15T12:10:03Z",
+            "content": "One file.",
+        },
+    ]
+    path.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+    return path
+
+
+def _uc_init(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    res = runner.invoke(
+        app,
+        [
+            "init", "--agent", "all", "--profile", "work",
+            "--trace-location", "main.agents", "--sql-warehouse-id", "wh-running", "--yes",
+        ],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    # Keep the Copilot hook synchronous so the export happens in-process.
+    monkeypatch.setenv("COPILOT_TRACE_ASYNC", "0")
+
+
+def test_copilot_and_agy_hooks_export_to_uc_location(
+    tmp_path: Path, monkeypatch, fake_databricks
+):
+    _uc_init(tmp_path, monkeypatch)
+    (exp_id,) = fake_databricks.experiments
+    prefix = f"main.agents.{exp_id}"
+
+    res_cp = runner.invoke(
+        app,
+        ["copilot-hook", "stop"],
+        input=json.dumps(
+            {
+                "session_id": "cp-sess-1",
+                "transcript_path": str(_copilot_transcript(tmp_path / "cp.jsonl")),
+            }
+        ),
+    )
+    assert json.loads(res_cp.stdout.strip()) == {"continue": True}
+
+    res_agy = runner.invoke(
+        app,
+        ["agy-hook"],
+        input=json.dumps(
+            {
+                "conversationId": "agy-conv-1",
+                "transcriptPath": str(_agy_transcript(tmp_path / "transcript.jsonl")),
+                "workspacePaths": [str(tmp_path)],
+            }
+        ),
+    )
+    assert json.loads(res_agy.stdout.strip()) == {"decision": "stop"}
+
+    infos = list(fake_databricks.trace_infos.values())
+    assert {i["trace_location"]["uc_table_prefix"]["table_prefix"] for i in infos} == {
+        exp_id
+    }
+    sessions = {i["trace_metadata"].get("mlflow.trace.session") for i in infos}
+    assert sessions == {"cp-sess-1", "agy-conv-1"}
+    assert {r["table"] for r in fake_databricks.otlp_requests} == {
+        f"{prefix}_otel_spans"
+    }
+    names = {s.name for r in fake_databricks.otlp_requests for s in r["spans"]}
+    assert {"tool_run_in_terminal", "tool_run_command"} <= names
+    assert fake_databricks.unknown == []
+
+
+def test_hook_with_unlinked_experiment_exports_nothing(
+    tmp_path: Path, monkeypatch, fake_databricks
+):
+    _uc_init(tmp_path, monkeypatch)
+    (exp_id,) = fake_databricks.experiments
+    fake_databricks.experiments[exp_id]["tags"].clear()  # binding removed out of band
+    writes_before = len(fake_databricks.writes())
+
+    res = runner.invoke(
+        app,
+        ["agy-hook"],
+        input=json.dumps(
+            {
+                "conversationId": "agy-conv-2",
+                "transcriptPath": str(_agy_transcript(tmp_path / "transcript.jsonl")),
+                "workspacePaths": [str(tmp_path)],
+            }
+        ),
+    )
+    assert json.loads(res.stdout.strip()) == {"decision": "stop"}
+    assert fake_databricks.trace_infos == {}
+    assert len(fake_databricks.writes()) == writes_before
